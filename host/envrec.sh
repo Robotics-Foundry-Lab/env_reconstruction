@@ -8,6 +8,7 @@
 set -e
 cd "$(dirname "$0")"
 export HOST_UID=$(id -u) HOST_GID=$(id -g)
+mkdir -p work   # before any container starts, or Docker creates it as root
 
 case "$1" in
   setup)
@@ -24,7 +25,6 @@ case "$1" in
     sed -n '2,8p' "$0"
     ;;
   *)
-    mkdir -p work
     docker compose run --rm envrec "$@"
     ;;
 esac

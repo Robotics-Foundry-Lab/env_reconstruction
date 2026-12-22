@@ -2,7 +2,7 @@
 
   envrec list   --robot 192.168.1.50:8080
   envrec build  --robot 192.168.1.50:8080 --recording 0003_20261222-201500 [--name "Kitchen"]
-  envrec build  --bag work/0003/bag --name Kitchen --no-upload      (a bag copied by hand)
+  envrec build  --bag 0003/bag --name Kitchen --no-upload   (a bag copied to work/0003/bag)
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
 
 Work folder per recording (resumable, finished steps are skipped; --redo STEP repeats one):
@@ -164,7 +164,7 @@ def main(argv=None):
     bp = sub.add_parser('build', help='download, reconstruct, train and upload')
     bp.add_argument('--robot', help='address of the robot, e.g. 192.168.1.50:8080')
     bp.add_argument('--recording', help='recording id from the 3D Scans tab / list')
-    bp.add_argument('--bag', help='a local bag folder instead of downloading')
+    bp.add_argument('--bag', help='a local bag folder instead of downloading, relative to work/')
     bp.add_argument('--name', help='model name in the web UI (default: Scan <number> <date>)')
     bp.add_argument('--steps', type=int, default=30000, help='training steps (default 30000)')
     bp.add_argument('--max-splats', type=int, default=1_000_000,

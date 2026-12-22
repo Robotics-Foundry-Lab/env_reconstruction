@@ -101,7 +101,7 @@ Useful options (`./envrec.sh build --help`):
 | `--steps 15000` | a quick preview |
 | `--poses robot` | skip COLMAP |
 | `--redo train` | train again with other settings. `--redo extract` starts over after the download |
-| `--bag PATH --no-upload` | build a bag copied by hand, keep the result on the PC |
+| `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
 
 ## 3. View it (browser)

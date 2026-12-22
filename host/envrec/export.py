@@ -87,15 +87,25 @@ def to_web(ply: Path, out_dir: Path) -> Optional[Path]:
     than the PLY. Falls back to the PLY itself (Spark reads both) if the tool fails."""
     target = out_dir / 'scene.sog'
     tool = shutil.which('splat-transform')
-    if tool:
-        cmd = [tool, '-q', '-g', 'cpu', '-w', str(ply), str(target)]
-        LOG.info('Converting for the web: %s', ' '.join(cmd))
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode == 0 and target.exists():
-            return target
-        LOG.warning('splat-transform failed (%s): %s', result.returncode,
-                    (result.stderr or result.stdout)[-2000:])
-    else:
+    if not tool:
         LOG.warning('splat-transform is not installed')
+    else:
+        # Clustering the view-dependent colour (SH) takes seconds on the GPU but hours on the CPU,
+        # so without a usable GPU (Vulkan) the SH bands are dropped instead
+        for options, note in ((['-g', '0'], ''),
+                              (['-g', 'cpu', '-H', '0'], ', without view-dependent colour')):
+            target.unlink(missing_ok=True)  # never take a stale or half written file for the result
+            cmd = [tool, '-q', *options[:2], '-w', str(ply), *options[2:], str(target)]
+            LOG.info('Converting for the web%s: %s', note, ' '.join(cmd))
+            try:
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+            except subprocess.TimeoutExpired:
+                LOG.warning('splat-transform took longer than 10 min')
+                continue
+            if result.returncode == 0 and target.exists():
+                return target
+            LOG.warning('splat-transform failed (%s): %s', result.returncode,
+                        (result.stderr or result.stdout)[-2000:])
+        target.unlink(missing_ok=True)
     LOG.warning('Uploading the uncompressed PLY instead')
     return None

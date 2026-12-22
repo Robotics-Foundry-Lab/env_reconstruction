@@ -145,7 +145,11 @@ class Extractor:
         D = np.array(info.d, float)
         w, h = info.width, info.height
         if D.size and np.any(np.abs(D) > 1e-9):
-            self.maps = cv2.initUndistortRectifyMap(K, D, None, K, (w, h), cv2.CV_32FC1)
+            # alpha 0 zooms in until every pixel shows the scene: black borders would be trained
+            # into the model as dark lines
+            K_new, _ = cv2.getOptimalNewCameraMatrix(K, D, (w, h), 0)
+            self.maps = cv2.initUndistortRectifyMap(K, D, None, K_new, (w, h), cv2.CV_32FC1)
+            K = K_new
         else:
             self.maps = None
         self.K = K
