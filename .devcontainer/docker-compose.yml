@@ -1,0 +1,27 @@
+services:
+  env_reconstruction:
+    build:
+      context: ..                # build context is parent folder
+      dockerfile: .devcontainer/Dockerfile
+      args:
+        WORKSPACE: ${WORKSPACE:-/workspace}
+    container_name: env_reconstruction
+    user: ros
+    network_mode: host
+    ipc: host
+    init: true # forwards docker stop to the entrypoint, which closes the bag cleanly
+    stop_grace_period: 30s # closing a large mcap (writing its index) takes a few seconds
+    cap_add:
+      - SYS_PTRACE
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+    environment:
+      # Leave this much free on the disk; the recording stops below it
+      MIN_FREE_GB: ${MIN_FREE_GB:-10}
+      DEPTH_RATE: ${DEPTH_RATE:-5} # depth images per second in the recording
+      RMW_IMPLEMENTATION: "rmw_cyclonedds_cpp"
+    volumes:
+      - ../:/workspace:cached
+    command: bash /workspace/entrypoint.sh
+    # no restart policy: a crash must not silently start a second recording
