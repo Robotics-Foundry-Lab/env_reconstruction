@@ -4,15 +4,8 @@ FROM nvidia/cuda:12.8.1-runtime-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      python3 python3-venv curl ca-certificates xz-utils libglib2.0-0 \
+      python3 python3-venv curl ca-certificates libglib2.0-0 \
    && rm -rf /var/lib/apt/lists/*
-
-# PlayCanvas splat-transform: PLY -> SOG (compressed for the browser)
-ARG NODE_VERSION=22.12.0
-RUN curl -fsSL https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz \
-      | tar -xJ -C /opt && mv /opt/node-v${NODE_VERSION}-linux-x64 /opt/node
-ENV PATH=/opt/node/bin:$PATH
-RUN npm install -g @playcanvas/splat-transform@3.13.1 && npm cache clean --force
 
 RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH

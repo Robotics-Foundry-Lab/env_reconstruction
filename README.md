@@ -15,9 +15,9 @@ The work is split in two:
 ```
 robot: Navigation (RealSense, TF) ──> env_reconstruction ──> recordings/<id>/bag  (mcap)
                                                                    │  HTTP (feature manager :8080)
-PC:    envrec.sh build: download ─> smooth path ─> NVBLOX ─> dots ─> colours from photos ─> .sog
+PC:    envrec.sh build: download ─> smooth path ─> NVBLOX ─> dots ─> colours from photos ─> .ply
                                                                    │  HTTP upload
-robot: models/<name>/scene.sog ──> 3D Scans tab (Spark renderer in the browser)
+robot: models/<name>/cloud.ply ──> 3D Scans tab (three.js points in the browser)
 ```
 
 ## 1. Record a scan (robot)
@@ -85,9 +85,9 @@ The result is in `work/<recording>/model_nvblox/`:
 
 | File | |
 |---|---|
-| `cloud.ply` | the point cloud with RGB colours, for CloudCompare, MeshLab or Open3D |
+| `cloud.ply` | the point cloud with RGB colours (binary PLY: float x y z, uchar red green blue). Uploaded for the 3D Scans tab; also opens in CloudCompare, MeshLab or Open3D |
+| `preview.jpg`, `meta.json` | thumbnail from above and the facts for the tab: size, spacing, camera path |
 | `trajectory.json` | the smooth path of the depth camera in the `map` frame |
-| `scene.sog`, `scene.ply` | the dots as small round splats, for the 3D Scans tab |
 
 Options (`./envrec.sh build --help`):
 
@@ -105,11 +105,29 @@ In the **3D Scans** tab:
 - **Orbit**: drag to rotate, right-drag to pan, wheel to zoom.
 - **Fly**: drag to look; W A S D to move; Q / E down and up; Shift for 4x speed; the wheel sets
   the speed. On a touch screen, one finger looks and two fingers move.
+- **Top view** looks straight down onto the whole model, x to the right as on the map.
+- **Double-click** a point: orbit around it (in Fly mode: turn towards it).
+- **Measure**: click two points; the distance, its horizontal part and the height difference
+  appear. A third click starts a new measurement, Esc stops.
 - **Fly camera path** replays the robot's recorded camera path.
-- **Cut above** hides everything above a height, to look into rooms from above.
-- Models are in the robot's `map` frame (x forward, y left, z up, metres).
+- **Screenshot** saves the view as PNG.
 
-The page needs WebGL 2 and loads the whole model, about 1 MB per room, over the robot's Wi-Fi.
+Settings in the panel (remembered by the browser):
+
+| Setting | |
+|---|---|
+| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Plain**: one colour, for the shape alone |
+| Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
+| Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
+| Points shown | draws only a share of the points (evenly over the model), for phones and slow PCs |
+| Hide above / Hide below | hide everything above or below a height: look into rooms from above, lift furniture off the floor |
+
+**Download** in the list of models gives the `cloud.ply` for CloudCompare and similar tools.
+Models are in the robot's `map` frame (x forward, y left, z up, metres). Models of the earlier
+Gaussian splatting pipeline (`scene.sog`) are still shown, with fewer settings.
+
+The page needs WebGL 2 and loads the whole model, 15 bytes per point (about 4 MB per room at
+2 cm), over the robot's Wi-Fi.
 
 ## Files
 
@@ -119,12 +137,13 @@ entrypoint.sh           one recording per container start
 src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; writes recording.json
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
-host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10, splat-transform),
+host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
                         envrec.sh, envrec/ (bagdata, path, dots, export, robot)
 ```
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
-`feature_manager`: `feature_manager/reconstruction.py` and `web/scans/`. The folders it serves are
+`feature_manager`: `feature_manager/reconstruction.py` and `web/scans/` (`points.js` draws the
+point clouds). The folders it serves are
 set under `reconstruction:` in `features.yml`.
 
 ## Limits

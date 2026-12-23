@@ -7,8 +7,8 @@
 
 Work folder per recording:
   work/<recording>/bag/            the downloaded recording (not downloaded twice)
-  work/<recording>/model_nvblox/   cloud.ply (point cloud), trajectory.json (smooth path) and for
-                                   the web UI scene.ply, scene.sog, preview.jpg, meta.json
+  work/<recording>/model_nvblox/   cloud.ply (the point cloud, also for the web UI),
+                                   trajectory.json (smooth path), preview.jpg, meta.json
 """
 
 import argparse
@@ -64,22 +64,20 @@ def cmd_build(args):
         raise SystemExit('No CUDA GPU visible in the container (NVIDIA Container Toolkit?)')
     import numpy as np
     from .dots import build
-    from .export import to_web
     model = root / MODEL
     LOG.info('== NVBLOX on %s', torch.cuda.get_device_name(0))
     result = build(bag, model, voxel=args.voxel, max_depth=args.max_depth)
-    web = to_web(model / 'scene.ply', model)
     p = result['points']
     lo, hi = np.percentile(p, 1, axis=0), np.percentile(p, 99, axis=0)
     (model / 'meta.json').write_text(json.dumps({
         'name': args.name or model_name(rec_id),
         'recording': rec_id,
         'created': datetime.datetime.now().isoformat(timespec='seconds'),
-        'splats': len(p),
+        'points': len(p),
         'frame': result['frame'],
         'bounds': {'min': np.round(lo, 2).tolist(), 'max': np.round(hi, 2).tolist()},
         'floor_z': 0.0,
-        'web_file': web.name if web else 'scene.ply',
+        'web_file': 'cloud.ply',
         'method': 'nvblox',
         'poses': 'robot SLAM, loops closed' if result['loops'] else 'robot SLAM, live',
         'images': len(result['cameras']),
@@ -104,8 +102,9 @@ def upload(args, rec_id: str, model: Path):
     if args.name:
         meta['name'] = args.name
         (model / 'meta.json').write_text(json.dumps(meta))
-    splat = meta.get('web_file', 'scene.ply')
-    files = [splat] + (['preview.jpg'] if (model / 'preview.jpg').exists() else [])
+    files = [meta.get('web_file', 'cloud.ply')]
+    if (model / 'preview.jpg').exists():
+        files.append('preview.jpg')
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
     LOG.info('Uploaded "%s": open the 3D Scans tab on the robot', meta['name'])

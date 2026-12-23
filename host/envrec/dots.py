@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from .bagdata import Recording
-from .export import write_cloud, write_splats
+from .export import write_cloud
 from .geometry import invert
 from .path import smooth_path
 
@@ -236,7 +236,6 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
 
     out.mkdir(parents=True, exist_ok=True)
     write_cloud(out / 'cloud.ply', p, rgb)
-    write_splats(out / 'scene.ply', p, rgb, 0.24 * voxel)
     preview(p, rgb, voxel, out / 'preview.jpg')
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
