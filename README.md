@@ -109,14 +109,18 @@ In the **3D Scans** tab:
 - **Double-click** a point: orbit around it (in Fly mode: turn towards it).
 - **Measure**: click two points; the distance, its horizontal part and the height difference
   appear. A third click starts a new measurement, Esc stops.
-- **Fly camera path** replays the robot's recorded camera path.
-- **Screenshot** saves the view as PNG.
+- **Play path** replays the robot's recorded camera path; the timeline next to it moves along
+  the path by hand, forwards and backwards, also while paused. Dragging the view or W A S D
+  leaves the replay where it is.
+- **Speed** is the speed of both Fly mode and the replay (0.05–5 m/s); the wheel changes it while
+  flying or replaying.
+- **Screenshot** saves the view as PNG. **Hide** folds the controls into a small button.
 
 Settings in the panel (remembered by the browser):
 
 | Setting | |
 |---|---|
-| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Plain**: one colour, for the shape alone |
+| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left) |
 | Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
 | Points shown | draws only a share of the points (evenly over the model), for phones and slow PCs |
