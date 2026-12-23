@@ -3,13 +3,12 @@
 <package format="3">
   <name>env_reconstruction</name>
   <version>0.1.0</version>
-  <description>Records 3D scans (compressed RealSense color and depth plus TF) for the Gaussian splatting pipeline on a PC, and reports how the recording goes.</description>
+  <description>Records 3D scans (compressed RealSense color and depth plus TF) for the NVBLOX pipeline on a PC, and reports how the recording goes.</description>
   <maintainer email="labor@todo.todo">labor</maintainer>
   <license>Apache-2.0</license>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
-  <exec_depend>nav_msgs</exec_depend>
   <exec_depend>visualization_msgs</exec_depend>
   <exec_depend>std_msgs</exec_depend>
   <exec_depend>geometry_msgs</exec_depend>

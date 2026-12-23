@@ -1,15 +1,20 @@
 #!/bin/bash
-# Records a 3D scan while the container runs: everything the Navigation container's SLAM and NVBLOX
-# use, so both can be run again later on the PC (camera images, lidar, wheel odometry, IMU, TF,
-# and the results of the live SLAM to compare with). Each start
+# Records a 3D scan while the container runs: only what the PC pipeline needs, i.e. photos, depth
+# images, TF and the loop closed path of the Navigation container's 2D SLAM. Each start
 # makes a new numbered recording in recordings/<NNNN>_<date>/ (the Jetson has no working RTC, so
 # dates alone do not sort). Stopping the container closes the bag. The PC pipeline in host/
-# turns a recording into a Gaussian splat model, see README.md.
+# turns a recording into a 3D point cloud (NVBLOX dots), see README.md.
 set -eo pipefail
 
 source /opt/ros/humble/setup.bash
-# The package (only the Python monitor) builds in seconds: build it on the first start
-if [ ! -f /workspace/install/setup.bash ]; then (cd /workspace && ./build.sh); fi
+# The package (only the Python monitor) builds in seconds: build it on the first start and whenever
+# its source changed, e.g. after git pull. Compared by content: the Jetson's clock is unreliable.
+SRC_HASH=$(cd /workspace && find src -type f -not -name '*.pyc' -print0 | sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
+if [ ! -f /workspace/install/setup.bash ] || [ "$(cat /workspace/install/.source_hash 2>/dev/null)" != "$SRC_HASH" ]; then
+    echo "Building the recorder (new or changed source)"
+    (cd /workspace && ./build.sh)
+    echo "$SRC_HASH" > /workspace/install/.source_hash
+fi
 source /workspace/install/setup.bash
 
 REC_ROOT="${REC_ROOT:-/workspace/recordings}"
@@ -45,8 +50,7 @@ rec_info id "$REC_ID"
 rec_info started now
 rec_info boot "$(cut -c1-8 /proc/sys/kernel/random/boot_id)"
 
-DEPTH_RATE="${DEPTH_RATE:-15}"              # NVBLOX integrates 15 depth images per second
-RECORD_STEREO="${RECORD_STEREO:-true}"    # infrared stereo images: only needed to rerun visual SLAM
+DEPTH_RATE="${DEPTH_RATE:-7.5}"             # the PC pipeline uses at most 7.5 depth images per second
 # Depth: the RealSense splitter's output has only the frames with the IR emitter on (the others
 # are for VSLAM and have no usable depth), about 30 per second. Throttled here to DEPTH_RATE and
 # recorded raw: compressedDepth would cost the camera process a PNG encoding of every frame.
@@ -55,29 +59,19 @@ DEPTH_OUT=/env_reconstruction/depth
 TOPICS=(
     /camera0/color/image_raw/compressed /camera0/color/camera_info
     "$DEPTH_OUT" /camera0/depth/camera_info
-    # slam_toolbox (lidar) and the EKF (wheels, gyro, visual SLAM)
-    /scan /odom_wheel /camera0/gyro/sample /camera0/accel/sample
-    /visual_slam/tracking/odometry
-    # what the live SLAM made of it
-    /tf /tf_static /odometry/filtered
-    # its whole trajectory with all loop closures applied (scan_monitor.py)
+    # robot and camera poses
+    /tf /tf_static
+    # the path of the 2D SLAM with all loop closures applied (scan_monitor.py)
     /env_reconstruction/slam_trajectory
 )
-# Emitter-off stereo pairs for visual SLAM, 640x480 at 30 Hz: about 18 MB/s, more than half the bag
-if [ "$RECORD_STEREO" = "true" ]; then
-    TOPICS+=(
-        /camera0/realsense_splitter_node/output/infra_1 /camera0/infra1/camera_info
-        /camera0/realsense_splitter_node/output/infra_2 /camera0/infra2/camera_info
-    )
-fi
 echo "Recording ${REC_ID}: ${TOPICS[*]}"
 
 # The topics may appear later (Navigation still starting): ros2 bag polls for them.
 # Images are compressed already, so no bag compression. A 50 MB write cache (~1.5 s of data)
 # bounds the loss on a power cut; the mcap then lacks its index, the PC pipeline reads it anyway.
-# The throttle passes an image once 1/rate has gone by. At exactly 1/15 s, timing jitter would make it
-# skip to the next image (10 Hz instead of 15), so it gets a slightly higher rate.
-THROTTLE=$(python3 -c "print(float('$DEPTH_RATE') * 1.25)")
+# The throttle passes an image once 1/rate has gone by. At exactly the wanted rate, timing jitter
+# would make it skip to the next image, so it gets a slightly higher one.
+THROTTLE=$(python3 -c "print(float('$DEPTH_RATE') * 1.15)")
 /opt/ros/humble/lib/topic_tools/throttle messages "$DEPTH_IN" "$THROTTLE" "$DEPTH_OUT" &
 THROTTLE_PID=$!
 ros2 bag record -o "$REC_DIR/bag" -s mcap --max-cache-size 50000000 --polling-interval 500 \

@@ -27,8 +27,7 @@ from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
 from rclpy.serialization import deserialize_message
-from nav_msgs.msg import Odometry
-from sensor_msgs.msg import CameraInfo, Image, Imu, LaserScan
+from sensor_msgs.msg import CameraInfo, Image
 from std_msgs.msg import String
 from visualization_msgs.msg import MarkerArray
 
@@ -84,15 +83,6 @@ class ScanMonitor(Node):
         self.create_subscription(CameraInfo, color_topic, self.color, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, depth_info, self.depth_info, qos_profile_sensor_data)
         self.create_subscription(Image, depth_topic, self.depth, qos_profile_sensor_data, raw=True)
-        # what the SLAM needs; the infrared images themselves are too big to receive a second time
-        self.slam = {}
-        for name, msg_type, topic in (
-                ('lidar', LaserScan, '/scan'), ('wheels', Odometry, '/odom_wheel'),
-                ('gyro', Imu, '/camera0/gyro/sample'),
-                ('visual SLAM', Odometry, '/visual_slam/tracking/odometry')):
-            self.slam[name] = Stream()
-            self.create_subscription(msg_type, topic, self.slam[name], qos_profile_sensor_data,
-                                     raw=True)
         # The graph comes 10 times a second and grows with the map: only the newest is kept, and it
         # is decoded only when it is stored
         self.graph = None
@@ -146,24 +136,19 @@ class ScanMonitor(Node):
             f'depth {self.depth.width}x{self.depth.height} {depth_rate:4.1f} Hz | '
             f'bag {size / 1e9:.2f} GB (+{speed / 1e6:.1f} MB/s) | {free / 1e9:.0f} GB free')
 
-        self.get_logger().info('SLAM input: ' + ' | '.join(
-            f'{name} {stream.take_rate(period):.0f} Hz' for name, stream in self.slam.items()))
-        if self.slam['lidar'].total and not (self.graph and self.scans) \
-                and now - self.started > 15:
-            self.get_logger().warn('No pose graph from slam_toolbox (2D SLAM): its loop closed '
-                                   'trajectory will be missing.')
-        silent = [name for name, stream in self.slam.items() if not stream.total]
-        if silent and now - self.started > 15:
-            self.get_logger().warn(f'Nothing received from: {", ".join(silent)}. The SLAM cannot '
-                                   'be run again from this recording without it.')
+        if self.graph and self.scans:
+            self.get_logger().info(f'SLAM path: {len(self.scans)} scans')
+        elif now - self.started > 15:
+            self.get_logger().warn('No pose graph from slam_toolbox: is Lidar SLAM on? The loop '
+                                   'closed path will be missing.')
 
         if not self.color.total and now - self.started > 15:
             self.get_logger().warn('No camera images yet: is Navigation running?')
         elif self.color.total and color_rate == 0:
             self.get_logger().warn('The camera stopped sending images.')
         if self.color.total and not self.depth.total and now - self.started > 15:
-            self.get_logger().warn('No depth images from the RealSense splitter: the 3D model '
-                                   'will be built from the color images alone.')
+            self.get_logger().warn('No depth images from the RealSense splitter: without '
+                                   'them no 3D model can be built.')
         if self.color.width and self.color.width < 1280:
             self.get_logger().warn(
                 f'Color is only {self.color.width}x{self.color.height}: set "Camera color '
@@ -200,6 +185,9 @@ def main(args=None):
         rclpy.spin(node)
     except (KeyboardInterrupt, SystemExit, ExternalShutdownException):
         pass
+    except Exception:
+        if rclpy.ok():  # a stop during the wait raises RCLError: only then harmless
+            raise
     code = node.exit_code
     node.destroy_node()
     rclpy.try_shutdown()

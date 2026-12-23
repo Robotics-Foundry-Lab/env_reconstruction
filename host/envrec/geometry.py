@@ -1,4 +1,4 @@
-"""Poses, quaternions, a TF buffer for recorded /tf and /tf_static, and similarity alignment.
+"""Poses, quaternions, a TF buffer for recorded /tf and /tf_static.
 
 Conventions: 4x4 homogeneous matrices T_a_b map points from frame b to frame a. Quaternions are
 x y z w like ROS. Cameras use the OpenCV optical frame (x right, y down, z forward), which is
@@ -22,27 +22,6 @@ def quat_to_matrix(q) -> np.ndarray:
         [s * (x * y + z * w), 1 - s * (x * x + z * z), s * (y * z - x * w)],
         [s * (x * z - y * w), s * (y * z + x * w), 1 - s * (x * x + y * y)],
     ])
-
-
-def matrix_to_quat(r: np.ndarray) -> np.ndarray:
-    """x y z w, w >= 0."""
-    m = r
-    t = np.trace(m)
-    if t > 0:
-        s = np.sqrt(t + 1.0) * 2
-        q = [(m[2, 1] - m[1, 2]) / s, (m[0, 2] - m[2, 0]) / s, (m[1, 0] - m[0, 1]) / s, 0.25 * s]
-    elif m[0, 0] > m[1, 1] and m[0, 0] > m[2, 2]:
-        s = np.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2
-        q = [0.25 * s, (m[0, 1] + m[1, 0]) / s, (m[0, 2] + m[2, 0]) / s, (m[2, 1] - m[1, 2]) / s]
-    elif m[1, 1] > m[2, 2]:
-        s = np.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2
-        q = [(m[0, 1] + m[1, 0]) / s, 0.25 * s, (m[1, 2] + m[2, 1]) / s, (m[0, 2] - m[2, 0]) / s]
-    else:
-        s = np.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2
-        q = [(m[0, 2] + m[2, 0]) / s, (m[1, 2] + m[2, 1]) / s, 0.25 * s, (m[1, 0] - m[0, 1]) / s]
-    q = np.array(q)
-    q /= np.linalg.norm(q)
-    return -q if q[3] < 0 else q
 
 
 def make_pose(t, q) -> np.ndarray:
@@ -155,47 +134,3 @@ class TfBuffer:
         if a is None or b is None or a[0] != b[0]:
             return None
         return invert(b[1]) @ a[1]
-
-
-def umeyama(src: np.ndarray, dst: np.ndarray, with_scale: bool = True):
-    """s, R, t minimising |dst - (s R src + t)|^2 for point sets [N,3]."""
-    mu_s, mu_d = src.mean(0), dst.mean(0)
-    xs, xd = src - mu_s, dst - mu_d
-    cov = xd.T @ xs / len(src)
-    U, D, Vt = np.linalg.svd(cov)
-    S = np.eye(3)
-    if np.linalg.det(U) * np.linalg.det(Vt) < 0:
-        S[2, 2] = -1
-    R = U @ S @ Vt
-    var = (xs ** 2).sum() / len(src)
-    s = float(np.trace(np.diag(D) @ S) / var) if with_scale and var > 0 else 1.0
-    t = mu_d - s * R @ mu_s
-    return s, R, t
-
-
-def robust_sim3(src: np.ndarray, dst: np.ndarray, threshold: float, iterations: int = 2000,
-                seed: int = 0):
-    """RANSAC around umeyama: robot poses have outliers (VSLAM jumps, wheel slip).
-    Returns (s, R, t, inlier mask) or None."""
-    n = len(src)
-    if n < 3:
-        return None
-    rng = np.random.default_rng(seed)
-    best = None
-    for _ in range(iterations):
-        idx = rng.choice(n, 3, replace=False)
-        if np.linalg.matrix_rank(src[idx] - src[idx].mean(0), tol=1e-6) < 2:
-            continue
-        s, R, t = umeyama(src[idx], dst[idx])
-        err = np.linalg.norm((s * (R @ src.T)).T + t - dst, axis=1)
-        inliers = err < threshold
-        if best is None or inliers.sum() > best.sum():
-            best = inliers
-    if best is None or best.sum() < 3:
-        return None
-    # refine on all inliers, twice
-    for _ in range(2):
-        s, R, t = umeyama(src[best], dst[best])
-        err = np.linalg.norm((s * (R @ src.T)).T + t - dst, axis=1)
-        best = err < threshold
-    return s, R, t, best

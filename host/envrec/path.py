@@ -1,0 +1,138 @@
+"""One smooth camera path for the whole recording.
+
+The live map -> odom correction jumps whenever the robot's SLAM closes a loop, and what was
+recorded before the jump keeps its old, wrong pose. The recorder therefore stores where the SLAM
+(slam_toolbox) puts all its earlier scans after each correction. Here they are joined by the
+odometry, which drifts but never jumps, in a pose graph: a path without jumps that closes its loops.
+"""
+
+import json
+import logging
+from typing import Dict, List, Optional
+
+import numpy as np
+from scipy import sparse
+from scipy.sparse.linalg import spsolve
+from scipy.spatial.transform import Rotation
+
+from .bagdata import Recording, open_bag
+
+LOG = logging.getLogger('envrec.path')
+SLAM_TOPIC = '/env_reconstruction/slam_trajectory'
+
+
+def _log(T: np.ndarray) -> np.ndarray:
+    return np.concatenate([T[:, :3, 3], Rotation.from_matrix(T[:, :3, :3]).as_rotvec()], 1)
+
+
+def _inv(T: np.ndarray) -> np.ndarray:
+    out = np.tile(np.eye(4), (len(T), 1, 1))
+    out[:, :3, :3] = T[:, :3, :3].transpose(0, 2, 1)
+    out[:, :3, 3] = -np.einsum('nij,nj->ni', out[:, :3, :3], T[:, :3, 3])
+    return out
+
+
+def solve_graph(T: np.ndarray, i, j, Z, sigma, iterations: int = 20):
+    """Pose graph. Z[k] is the measured T_i_j, sigma [k,2] its error in m and rad."""
+    n, m = len(T), len(i)
+    T, Zi = T.copy(), _inv(Z)
+    W = np.repeat(1 / sigma, 3, axis=1)
+    for _ in range(iterations):
+        E = Zi @ _inv(T[i]) @ T[j]
+        r = _log(E) * W
+        A = _inv(T[j]) @ T[i]                                 # adjoint: motion of i seen from j
+        R, t = A[:, :3, :3], A[:, :3, 3]
+        S = np.zeros((m, 3, 3))
+        S[:, 0, 1], S[:, 0, 2], S[:, 1, 2] = -t[:, 2], t[:, 1], -t[:, 0]
+        S -= S.transpose(0, 2, 1)
+        Ad = np.zeros((m, 6, 6))
+        Ad[:, :3, :3], Ad[:, 3:, 3:], Ad[:, :3, 3:] = R, R, S @ R
+        Rz = E[:, :3, :3]                                     # translation error is in Z's frame
+        Jj = np.zeros((m, 6, 6))
+        Jj[:, :3, :3], Jj[:, 3:, 3:] = Rz, np.eye(3)
+        Jj = Jj * W[:, :, None]
+        Ji = -Jj @ Ad
+        row = np.arange(6 * m).reshape(m, 6)
+        rows = np.broadcast_to(row[:, :, None], (m, 6, 6))
+        ci = np.broadcast_to((6 * i[:, None] + np.arange(6))[:, None], (m, 6, 6))
+        cj = np.broadcast_to((6 * j[:, None] + np.arange(6))[:, None], (m, 6, 6))
+        J = sparse.csr_matrix((np.r_[Ji.ravel(), Jj.ravel()],
+                               (np.r_[rows.ravel(), rows.ravel()], np.r_[ci.ravel(), cj.ravel()])),
+                              shape=(6 * m, 6 * n))
+        H = J.T @ J + sparse.diags(np.r_[np.full(6, 1e8), np.full(6 * n - 6, 1e-6)])
+        x = -spsolve(H.tocsc(), J.T @ r.ravel()).reshape(n, 6)
+        T[:, :3, 3] += np.einsum('nij,nj->ni', T[:, :3, :3], x[:, :3])
+        T[:, :3, :3] = T[:, :3, :3] @ Rotation.from_rotvec(x[:, 3:]).as_matrix()
+        if np.abs(x).max() < 1e-5:
+            break
+    return T
+
+
+def smooth_path(rec: Recording, nodes: List[Dict]) -> Optional[np.ndarray]:
+    """Poses of the nodes on the path of the robot's own SLAM, with every loop closure applied to
+    the past. None if the recording doesn't have it.
+
+    slam_toolbox gives the corrected x, y of all its scans, but not their heading and time. The time
+    comes from its /pose message per scan (same order), the heading from the odometry between the
+    scans, fitted to the corrected positions."""
+    last = None
+    with open_bag(rec.bag) as reader:
+        conns = [c for c in reader.connections if c.topic == SLAM_TOPIC]
+        # an empty list would mean all topics
+        for conn, _t, raw in reader.messages(connections=conns) if conns else ():
+            last = reader.deserialize(raw, conn.msgtype).data
+    if last is None:
+        return None
+    data = json.loads(last)
+    # if the recording started later than the SLAM, the first scans have no time: count from the end
+    graph, scans = sorted(data['nodes']), sorted(data['scans'])
+    k = min(len(graph), len(scans))
+    if k < 10:
+        LOG.warning('The recorded SLAM trajectory has only %d scans', k)
+        return None
+    xy, live = np.array(graph[-k:])[:, 1:], np.array(scans[-k:])
+    base = 'base_footprint' if 'base_footprint' in rec.tf.frames() else 'base_link'
+    odom = [rec.tf.lookup('odom', base, t) for t in live[:, 0]]
+    use = [i for i, T in enumerate(odom) if T is not None]
+    xy, live, odom = xy[use], live[use], np.array([odom[i] for i in use])
+    n = len(odom)
+    T = np.tile(np.eye(4), (n + 1, 1, 1))  # node 0 is the map origin
+    T[1:, :3, :3] = Rotation.from_euler('z', live[:, 3:4]).as_matrix()
+    T[1:, :2, 3] = xy
+    step = _inv(odom[:-1]) @ odom[1:]
+    dist = np.linalg.norm(step[:, :3, 3], axis=1)
+    turn = np.linalg.norm(Rotation.from_matrix(step[:, :3, :3]).as_rotvec(), axis=1)
+    fix = np.tile(np.eye(4), (n, 1, 1))
+    fix[:, :2, 3] = xy
+    fix[:, :3, :3] = T[1:, :3, :3]
+    # The live heading is right unless a loop closure turned the scan afterwards. A turn also moves
+    # the scans around it: by 1 cm per 0.01 rad at 1 m. So look at all scans within 1 m of path.
+    moved = np.linalg.norm(xy - live[:, 1:3], axis=1)
+    path = np.r_[0, np.cumsum(dist)]
+    lo, hi = np.searchsorted(path, path - 1.0), np.searchsorted(path, path + 1.0, 'right')
+    near = np.array([moved[a:b].max() for a, b in zip(lo, hi)])
+    sigma = np.concatenate([np.stack([0.003 + 0.05 * dist, 0.002 + 0.04 * turn], 1),
+                            np.stack([np.full(n, 0.005), 0.01 + near], 1)])
+    T = solve_graph(T, np.r_[np.arange(1, n), np.zeros(n, int)],
+                       np.r_[np.arange(2, n + 1), np.arange(1, n + 1)],
+                       np.concatenate([step, fix]), sigma)
+    T = T[1:]
+    moved = np.linalg.norm(T[:, :2, 3] - live[:, 1:3], axis=1)
+    LOG.info("Path of the robot's SLAM: %d scans, loop closures moved them by %.1f cm (median), "
+             '%.1f cm (max)', n, 100 * np.median(moved), 100 * moved.max())
+    # map -> odom correction at every scan, blended in between
+    C = T @ _inv(odom)
+    out = []
+    for node in nodes:
+        t = node['stamp']
+        if t > live[-1, 0]:  # after the last stored scan nothing was corrected any more
+            out.append(node['live'])
+            continue
+        j = int(np.clip(np.searchsorted(live[:, 0], t), 1, n - 1))
+        a = np.clip((t - live[j - 1, 0]) / max(live[j, 0] - live[j - 1, 0], 1e-6), 0, 1)
+        P = C[j - 1:j + 1] @ node['odom']  # blended at the camera, not at the far odom origin
+        M = np.eye(4)
+        M[:3, 3] = (1 - a) * P[0, :3, 3] + a * P[1, :3, 3]
+        M[:3, :3] = Rotation.from_matrix(P[:, :3, :3]).mean([1 - a + 1e-9, a + 1e-9]).as_matrix()
+        out.append(M)
+    return np.array(out)

@@ -1,8 +1,8 @@
 #!/bin/bash
-# Gaussian splat models from recordings of the robot's Environment Reconstruction feature.
-#   ./envrec.sh setup                                   build the Docker image (once, ~20 min)
+# NVBLOX dots (3D point clouds) from recordings of the robot's Environment Reconstruction feature.
+#   ./envrec.sh setup                                   build the Docker image (once, ~10 min)
 #   ./envrec.sh list  --robot ROBOT:8080                recordings on the robot
-#   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (~45 min)
+#   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (a few min)
 #   ./envrec.sh build --help                            all options
 #   ./envrec.sh update --robot ROBOT:8080               get the newest pipeline from the robot
 set -e
@@ -14,7 +14,7 @@ case "$1" in
   setup)
     docker compose build
     docker compose run --rm --entrypoint python envrec -c \
-      "import torch, gsplat; print('GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NOT VISIBLE (NVIDIA Container Toolkit?)'); print('gsplat', gsplat.__version__)"
+      "import torch, nvblox_torch; print('GPU:', torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'NOT VISIBLE (NVIDIA Container Toolkit?)'); print('nvblox_torch', nvblox_torch.__version__)"
     ;;
   update)
     [ "$2" = "--robot" ] && [ -n "$3" ] || { echo "usage: $0 update --robot ROBOT:8080"; exit 1; }

@@ -1,26 +1,18 @@
-"""Turns a recording (rosbag2 mcap) into a training dataset of keyframes.
+"""Reads a recording (rosbag2 mcap): TF, depth images and the sharpest photos.
 
-Output folder:
-  images/00000.jpg   undistorted color keyframes (sharpest frame per stretch of motion)
-  depth/00000.png    16 bit depth in mm, registered into the color camera, half its resolution
-  frames.json        intrinsics of the undistorted images and per keyframe the robot's camera
-                     pose (camera to fixed frame, OpenCV axes) from the recorded TF
-
-The bag is read three times (TF and timestamps, color, depth), so no image is kept in memory
-for long; a 10 minute recording has ~9000 color images.
+The bag is read once per kind of data, so a long recording doesn't have to fit into memory.
 """
 
-import json
 import logging
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 import cv2
 import numpy as np
 from rosbags.highlevel import AnyReader
-from rosbags.typesys import Stores, get_typestore
+from rosbags.typesys import get_typestore, Stores
 
-from .geometry import TfBuffer, invert, rotation_angle
+from .geometry import rotation_angle, TfBuffer
 
 LOG = logging.getLogger('envrec.bag')
 
@@ -28,7 +20,7 @@ COLOR_TOPIC = '/camera0/color/image_raw/compressed'
 COLOR_INFO = '/camera0/color/camera_info'
 DEPTH_TOPICS = ('/env_reconstruction/depth', '/camera0/realsense_splitter_node/output/depth')
 DEPTH_INFO = '/camera0/depth/camera_info'
-MIN_GAP = 0.13  # s between the depth images that slam.py and fuse.py use: recordings have 5 or 15 Hz
+MIN_GAP = 0.115  # s between the depth images that are used: at most every 4th of the camera's 30 Hz
 
 
 def stamp_of(msg) -> float:
@@ -47,16 +39,14 @@ def sharpness(jpeg: bytes) -> float:
     return float(cv2.Laplacian(img, cv2.CV_32F).var())
 
 
-class Extractor:
-    def __init__(self, bag: Path, out: Path, min_move: float = 0.12, min_turn_deg: float = 6.0,
-                 max_frames: int = 500, window: float = 0.5, max_depth: float = 4.0):
+class Recording:
+    def __init__(self, bag: Path, min_move: float = 0.12, min_turn_deg: float = 6.0,
+                 max_photos: int = 500, window: float = 0.5):
         self.bag = bag
-        self.out = out
         self.min_move = min_move
         self.min_turn = np.radians(min_turn_deg)
-        self.max_frames = max_frames
+        self.max_photos = max_photos
         self.window = window
-        self.max_depth = max_depth
         self.tf = TfBuffer()
         self.color_info = None
         self.depth_info = None
@@ -65,8 +55,7 @@ class Extractor:
         self.depth_topic = None
         self.color_stamps: List[float] = []
         self.depth_stamps: List[float] = []
-
-    # ------------------------------------------------------------ pass 1: TF, infos, stamps
+        self.scan()
 
     def scan(self):
         with open_bag(self.bag) as reader:
@@ -94,22 +83,80 @@ class Extractor:
                     self.depth_info = reader.deserialize(raw, conn.msgtype)
         if self.color_info is None:
             raise RuntimeError(f'The recording has no {COLOR_INFO}')
+        if self.depth_info is None or not self.depth_stamps:
+            raise RuntimeError('The recording has no depth images')
         frames = self.tf.frames()
         self.fixed = 'map' if 'map' in frames else 'odom' if 'odom' in frames else None
         if self.fixed is None:
             raise RuntimeError(f'Neither map nor odom in TF (frames: {frames})')
         LOG.info('%d color images, %d depth images (%s), fixed frame %s, %d TF frames',
-                 len(self.color_stamps), len(self.depth_stamps), self.depth_topic or 'none',
+                 len(self.color_stamps), len(self.depth_stamps), self.depth_topic,
                  self.fixed, len(frames))
-
-    # ------------------------------------------------------------ keyframe choice
+        self.undistortion()
 
     def camera_pose(self, frame: str, stamp: float) -> Optional[np.ndarray]:
         return self.tf.lookup(self.fixed, frame, stamp)
 
-    def plan_keyframes(self):
+    def undistortion(self):
+        info = self.color_info
+        K = np.array(info.k, float).reshape(3, 3)
+        D = np.array(info.d, float)
+        w, h = info.width, info.height
+        if D.size and np.any(np.abs(D) > 1e-9):
+            # alpha 0 zooms in until every pixel shows the scene, without black borders
+            K_new, _ = cv2.getOptimalNewCameraMatrix(K, D, (w, h), 0)
+            self.maps = cv2.initUndistortRectifyMap(K, D, None, K_new, (w, h), cv2.CV_32FC1)
+            K = K_new
+        else:
+            self.maps = None
+        self.K = K
+        self.size = (w, h)
+
+    def nodes(self) -> List[Dict]:
+        """One entry per used depth image: time, pose in odom and (live) in map, turning speed."""
+        out = []
+        for t in sorted(self.depth_stamps):
+            if out and t - out[-1]['stamp'] < MIN_GAP:
+                continue
+            odom = self.tf.lookup('odom', self.depth_frame, t)
+            live = self.camera_pose(self.depth_frame, t)
+            if odom is None or live is None:
+                continue
+            a = self.tf.lookup('odom', self.depth_frame, t - 0.05)
+            b = self.tf.lookup('odom', self.depth_frame, t + 0.05)
+            speed = 0.0 if a is None or b is None else \
+                np.degrees(rotation_angle(a[:3, :3].T @ b[:3, :3])) / 0.1
+            out.append({'stamp': t, 'odom': odom, 'live': live, 'speed': speed})
+        return out
+
+    def depth_images(self, stamps) -> Iterator[Tuple[float, np.ndarray]]:
+        """(time, metres [H,W]) of the wanted depth images."""
+        wanted = set(stamps)
+        with open_bag(self.bag) as reader:
+            conns = [c for c in reader.connections if c.topic == self.depth_topic]
+            for conn, _t, raw in reader.messages(connections=conns):
+                msg = reader.deserialize(raw, conn.msgtype)
+                if stamp_of(msg) in wanted:
+                    depth = self.decode_depth(msg)
+                    if depth is not None:
+                        yield stamp_of(msg), depth
+
+    @staticmethod
+    def decode_depth(msg) -> Optional[np.ndarray]:
+        """sensor_msgs/Image 16UC1 (mm) or 32FC1 (m) -> metres, float32."""
+        data = np.frombuffer(bytes(msg.data), np.uint8)
+        if msg.encoding in ('16UC1', 'mono16'):
+            d = data.view('>u2' if msg.is_bigendian else '<u2').reshape(msg.height, -1)[:, :msg.width]
+            return d.astype(np.float32) * 0.001
+        if msg.encoding == '32FC1':
+            d = data.view('>f4' if msg.is_bigendian else '<f4').reshape(msg.height, -1)[:, :msg.width]
+            return np.nan_to_num(d.astype(np.float32), nan=0.0, posinf=0.0)
+        LOG.warning('Unsupported depth encoding %s', msg.encoding)
+        return None
+
+    def plan_photos(self):
         """Pose of every color image, then the motion thresholds, raised until at most
-        max_frames keyframes are expected."""
+        max_photos photos are expected."""
         self.poses = [self.camera_pose(self.color_frame, s) for s in self.color_stamps]
         valid = sum(p is not None for p in self.poses)
         LOG.info('%d of %d color images have a camera pose', valid, len(self.poses))
@@ -118,11 +165,11 @@ class Extractor:
         scale = 1.0
         for _ in range(30):
             n = self._count(scale)
-            if n <= self.max_frames:
+            if n <= self.max_photos:
                 break
             scale *= 1.15
         self.scale = scale
-        LOG.info('Keyframe every %.2f m or %.1f deg (about %d keyframes)',
+        LOG.info('Photo every %.2f m or %.1f deg (about %d photos)',
                  self.min_move * scale, np.degrees(self.min_turn * scale), n)
 
     def _count(self, scale: float) -> int:
@@ -138,28 +185,10 @@ class Extractor:
         return (np.linalg.norm(a[:3, 3] - b[:3, 3]) >= self.min_move * scale
                 or rotation_angle(a[:3, :3].T @ b[:3, :3]) >= self.min_turn * scale)
 
-    # ------------------------------------------------------------ pass 2: color
-
-    def undistortion(self):
-        info = self.color_info
-        K = np.array(info.k, float).reshape(3, 3)
-        D = np.array(info.d, float)
-        w, h = info.width, info.height
-        if D.size and np.any(np.abs(D) > 1e-9):
-            # alpha 0 zooms in until every pixel shows the scene: black borders would be trained
-            # into the model as dark lines
-            K_new, _ = cv2.getOptimalNewCameraMatrix(K, D, (w, h), 0)
-            self.maps = cv2.initUndistortRectifyMap(K, D, None, K_new, (w, h), cv2.CV_32FC1)
-            K = K_new
-        else:
-            self.maps = None
-        self.K = K
-        self.size = (w, h)
-
-    def extract_color(self):
-        (self.out / 'images').mkdir(parents=True, exist_ok=True)
-        self.undistortion()
-        self.keyframes: List[Dict] = []
+    def photos(self) -> List[Dict]:
+        """The sharpest photo per stretch of motion: time, sharpness, JPEG."""
+        self.plan_photos()
+        photos: List[Dict] = []
         last_pose = None
         window_end = None
         best = None  # (sharpness, index, jpeg bytes)
@@ -167,13 +196,7 @@ class Extractor:
 
         def commit():
             score, i, jpeg = best
-            img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-            if self.maps is not None:
-                img = cv2.remap(img, *self.maps, cv2.INTER_LINEAR)
-            name = f'{len(self.keyframes):05d}'
-            cv2.imwrite(str(self.out / 'images' / f'{name}.jpg'), img, [cv2.IMWRITE_JPEG_QUALITY, 95])
-            self.keyframes.append({'name': name, 'stamp': self.color_stamps[i], 'sharpness': score,
-                                   'T': self.poses[i]})
+            photos.append({'stamp': self.color_stamps[i], 'sharpness': score, 'jpeg': jpeg})
 
         with open_bag(self.bag) as reader:
             conns = [c for c in reader.connections if c.topic == COLOR_TOPIC]
@@ -204,111 +227,14 @@ class Extractor:
                     best = (sharpness(jpeg), i, jpeg)
             if window_end is not None and best is not None:
                 commit()
-        scores = np.array([k['sharpness'] for k in self.keyframes])
-        LOG.info('%d keyframes, sharpness median %.0f (min %.0f)', len(self.keyframes),
+        scores = np.array([k['sharpness'] for k in photos])
+        LOG.info('%d photos chosen, sharpness median %.0f (min %.0f)', len(photos),
                  np.median(scores) if len(scores) else 0, scores.min() if len(scores) else 0)
+        return photos
 
-    # ------------------------------------------------------------ pass 3: depth
-
-    def extract_depth(self, max_dt: float = 0.12):
-        if not self.depth_topic or self.depth_info is None or not self.depth_stamps:
-            LOG.warning('No depth images: training from color only')
-            return
-        (self.out / 'depth').mkdir(parents=True, exist_ok=True)
-        stamps = np.array(self.depth_stamps)
-        wanted: Dict[float, List[Dict]] = {}
-        for kf in self.keyframes:
-            j = int(np.argmin(np.abs(stamps - kf['stamp'])))
-            if abs(stamps[j] - kf['stamp']) <= max_dt:
-                wanted.setdefault(stamps[j], []).append(kf)
-        Kd = np.array(self.depth_info.k, float).reshape(3, 3)
-        w, h = self.size
-        self.depth_size = (w // 2, h // 2)
-        K_half = self.K.copy()
-        K_half[:2] *= 0.5
-        found = 0
-        with open_bag(self.bag) as reader:
-            conns = [c for c in reader.connections if c.topic == self.depth_topic]
-            for conn, _t, raw in reader.messages(connections=conns):
-                msg = reader.deserialize(raw, conn.msgtype)
-                kfs = wanted.get(stamp_of(msg))
-                if not kfs:
-                    continue
-                depth = self.decode_depth(msg)
-                if depth is None:
-                    continue
-                T_depth = self.camera_pose(msg.header.frame_id, stamp_of(msg))
-                for kf in kfs:
-                    if T_depth is None:
-                        continue
-                    # depth camera -> color camera, with the motion between both stamps
-                    T_c_d = invert(kf['T']) @ T_depth
-                    reg = register_depth(depth, Kd, T_c_d, K_half, self.depth_size, self.max_depth)
-                    cv2.imwrite(str(self.out / 'depth' / f'{kf["name"]}.png'),
-                                np.round(reg * 1000).astype(np.uint16))
-                    kf['depth'] = f'{kf["name"]}.png'
-                    found += 1
-        LOG.info('Depth for %d of %d keyframes', found, len(self.keyframes))
-
-    @staticmethod
-    def decode_depth(msg) -> Optional[np.ndarray]:
-        """sensor_msgs/Image 16UC1 (mm) or 32FC1 (m) -> metres, float32."""
-        data = np.frombuffer(bytes(msg.data), np.uint8)
-        if msg.encoding in ('16UC1', 'mono16'):
-            d = data.view('>u2' if msg.is_bigendian else '<u2').reshape(msg.height, -1)[:, :msg.width]
-            return d.astype(np.float32) * 0.001
-        if msg.encoding == '32FC1':
-            d = data.view('>f4' if msg.is_bigendian else '<f4').reshape(msg.height, -1)[:, :msg.width]
-            return np.nan_to_num(d.astype(np.float32), nan=0.0, posinf=0.0)
-        LOG.warning('Unsupported depth encoding %s', msg.encoding)
-        return None
-
-    # ------------------------------------------------------------ all
-
-    def run(self) -> Path:
-        self.scan()
-        self.plan_keyframes()
-        self.extract_color()
-        self.extract_depth()
-        fx, fy, cx, cy = self.K[0, 0], self.K[1, 1], self.K[0, 2], self.K[1, 2]
-        meta = {
-            'fixed_frame': self.fixed,
-            'camera': {'width': self.size[0], 'height': self.size[1],
-                       'fx': fx, 'fy': fy, 'cx': cx, 'cy': cy},
-            'depth_size': list(getattr(self, 'depth_size', ())) or None,
-            'depth_scale': 0.001,
-            'frames': [{'name': k['name'], 'stamp': k['stamp'], 'sharpness': k['sharpness'],
-                        'depth': k.get('depth'), 'T_world_cam': k['T'].tolist()}
-                       for k in self.keyframes],
-        }
-        (self.out / 'frames.json').write_text(json.dumps(meta, indent=1))
-        return self.out / 'frames.json'
-
-
-def register_depth(depth: np.ndarray, Kd: np.ndarray, T_c_d: np.ndarray, Kc: np.ndarray,
-                   size, max_depth: float) -> np.ndarray:
-    """Reprojects a depth image into another (color) camera; the nearest point wins per pixel.
-    Returns metres, 0 = no measurement."""
-    h, w = depth.shape
-    v, u = np.nonzero((depth > 0.15) & (depth < max_depth))
-    z = depth[v, u]
-    x = (u - Kd[0, 2]) / Kd[0, 0] * z
-    y = (v - Kd[1, 2]) / Kd[1, 1] * z
-    p = T_c_d[:3, :3] @ np.stack([x, y, z]) + T_c_d[:3, 3:4]
-    zc = p[2]
-    ok = zc > 0.1
-    uc = np.round(Kc[0, 0] * p[0, ok] / zc[ok] + Kc[0, 2]).astype(np.int64)
-    vc = np.round(Kc[1, 1] * p[1, ok] / zc[ok] + Kc[1, 2]).astype(np.int64)
-    zc = zc[ok]
-    W, H = size
-    inside = (uc >= 0) & (uc < W) & (vc >= 0) & (vc < H)
-    uc, vc, zc = uc[inside], vc[inside], zc[inside]
-    out = np.full(H * W, np.inf, np.float32)
-    np.minimum.at(out, vc * W + uc, zc.astype(np.float32))
-    out = out.reshape(H, W)
-    # The depth camera sees wider than the color camera, so its pixels land with 1 px gaps:
-    # fill those with the nearest neighbour (3x3 minimum), larger holes stay empty
-    near = cv2.erode(out, np.ones((3, 3), np.uint8))
-    out = np.where(np.isinf(out), near, out)
-    out[~(out < max_depth + 1)] = 0  # inf, and FLT_MAX that erode pads the border with
-    return out
+    def decode_photo(self, jpeg: bytes) -> np.ndarray:
+        """Undistorted RGB image."""
+        img = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        if self.maps is not None:
+            img = cv2.remap(img, *self.maps, cv2.INTER_LINEAR)
+        return img[..., ::-1].copy()

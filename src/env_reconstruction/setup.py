@@ -14,7 +14,7 @@ setup(
     zip_safe=True,
     maintainer='labor',
     maintainer_email='labor@todo.todo',
-    description='Records 3D scans for the Gaussian splatting pipeline on a PC.',
+    description='Records 3D scans for the NVBLOX pipeline on a PC.',
     license='Apache-2.0',
     tests_require=['pytest'],
     entry_points={

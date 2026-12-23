@@ -5,9 +5,8 @@ services:
     image: envrec-host
     network_mode: host          # reaches the robot like the browser does
     user: "${HOST_UID:-0}:${HOST_GID:-0}"  # work/ belongs to you, not root
-    shm_size: 2gb
     environment:
-      NVIDIA_DRIVER_CAPABILITIES: all   # splat-transform needs Vulkan, not only CUDA
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
     deploy:
       resources:
         reservations:
