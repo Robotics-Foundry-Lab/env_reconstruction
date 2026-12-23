@@ -19,7 +19,9 @@ services:
     environment:
       # Leave this much free on the disk; the recording stops below it
       MIN_FREE_GB: ${MIN_FREE_GB:-10}
-      DEPTH_RATE: ${DEPTH_RATE:-5} # depth images per second in the recording
+      DEPTH_RATE: ${DEPTH_RATE:-15} # depth images per second in the recording
+      # Infrared stereo images (18 MB/s), only needed to run the visual SLAM again on the PC
+      RECORD_STEREO: ${RECORD_STEREO:-true}
       RMW_IMPLEMENTATION: "rmw_cyclonedds_cpp"
     volumes:
       - ../:/workspace:cached

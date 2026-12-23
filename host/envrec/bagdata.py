@@ -28,6 +28,7 @@ COLOR_TOPIC = '/camera0/color/image_raw/compressed'
 COLOR_INFO = '/camera0/color/camera_info'
 DEPTH_TOPICS = ('/env_reconstruction/depth', '/camera0/realsense_splitter_node/output/depth')
 DEPTH_INFO = '/camera0/depth/camera_info'
+MIN_GAP = 0.13  # s between the depth images that slam.py and fuse.py use: recordings have 5 or 15 Hz
 
 
 def stamp_of(msg) -> float:

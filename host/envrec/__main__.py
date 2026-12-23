@@ -3,12 +3,16 @@
   envrec list   --robot 192.168.1.50:8080
   envrec build  --robot 192.168.1.50:8080 --recording 0003_20261222-201500 [--name "Kitchen"]
   envrec build  --bag 0003/bag --name Kitchen --no-upload   (a bag copied to work/0003/bag)
+  envrec build  ... --method fusion      solid surface from the depth images, in minutes
+  envrec build  ... --method cloud       coloured point cloud on a path with loop closures
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
 
 Work folder per recording (resumable, finished steps are skipped; --redo STEP repeats one):
   work/<recording>/bag/       the downloaded recording
   work/<recording>/dataset/   keyframes, registered depth, poses       (steps: extract, poses)
   work/<recording>/model/     scene.ply, scene.sog, preview.jpg, meta.json   (step: train)
+  work/<recording>/model_fusion/   the same files from --method fusion  (no poses step)
+  work/<recording>/model_cloud/    the same, plus cloud.ply and trajectory.json (--method cloud)
 """
 
 import argparse
@@ -29,6 +33,10 @@ STEPS = ('download', 'extract', 'poses', 'train')
 def model_name(rec_id: str) -> str:
     m = re.match(r'^(\d{4})_(\d{4})(\d{2})(\d{2})', rec_id)
     return f'Scan {m.group(1)} {m.group(2)}-{m.group(3)}-{m.group(4)}' if m else rec_id[:60]
+
+
+def model_dir(root: Path, method: str) -> Path:
+    return root / ('model' if method == 'splats' else f'model_{method}')
 
 
 def cmd_list(args):
@@ -55,7 +63,8 @@ def cmd_build(args):
         rec_id = args.recording
         root = work / rec_id
         bag = root / 'bag'
-    dataset, model = root / 'dataset', root / 'model'
+    trained = args.method == 'splats'
+    dataset, model = root / 'dataset', model_dir(root, args.method)
     redo = set(args.redo or [])
     if 'extract' in redo:
         redo |= {'poses', 'train'}
@@ -77,13 +86,16 @@ def cmd_build(args):
         Extractor(bag, dataset, min_move=args.min_move, min_turn_deg=args.min_turn,
                   max_frames=args.max_frames).run()
 
-    if 'poses' in redo or not (dataset / 'poses.json').exists():
+    if trained and ('poses' in redo or not (dataset / 'poses.json').exists()):
         from .sfm import estimate_poses
         LOG.info('== Camera poses (%s)', args.poses)
         estimate_poses(dataset, mode=args.poses)
 
     if 'train' in redo or not (model / 'scene.ply').exists():
-        train(args, rec_id, dataset, model)
+        if not trained:
+            build_from_depth(args, rec_id, bag, dataset, model)
+        else:
+            train(args, rec_id, dataset, model)
 
     if not args.no_upload:
         upload(args, rec_id, model)
@@ -109,30 +121,61 @@ def train(args, rec_id: str, dataset: Path, model: Path):
     splats = clean(trainer.splats(), *trainer.bounds)
     write_ply(model / 'scene.ply', splats)
     web = to_web(model / 'scene.ply', model)
+    write_meta(args, rec_id, dataset, model, web, splats['means'], data.c2w, {
+        'poses': data.pose_source,
+        'images': len(data.frames),
+        'steps': args.steps,
+        'train_minutes': round(trainer.train_time / 60, 1),
+        **stats,
+    })
+    del trainer
+    torch.cuda.empty_cache()
 
-    means = splats['means']
+
+def build_from_depth(args, rec_id: str, bag: Path, dataset: Path, model: Path):
+    import torch
+    from .export import to_web
+
+    if not torch.cuda.is_available():
+        raise SystemExit('No CUDA GPU visible in the container (NVIDIA Container Toolkit?)')
+    if args.method == 'cloud':
+        from .cloud import build
+        source = 'offline SLAM'
+    else:
+        from .fuse import fuse as build
+        source = 'robot + depth alignment'
+    LOG.info('== Method %s on %s', args.method, torch.cuda.get_device_name(0))
+    result = build(bag, dataset, model, voxel=args.voxel, max_splats=args.max_splats)
+    web = to_web(model / 'scene.ply', model)
+    write_meta(args, rec_id, dataset, model, web, result['splats']['means'], result['poses'], {
+        'method': args.method,
+        'poses': source,
+        'images': len(result['poses']),
+        'depth_images': result['depth_images'],
+        'voxel': round(result['voxel'], 4),
+        'train_minutes': round(result['minutes'], 1),
+    })
+
+
+def write_meta(args, rec_id: str, dataset: Path, model: Path, web, means, cameras, details: dict):
+    import numpy as np
     lo, hi = np.percentile(means, 1, axis=0), np.percentile(means, 99, axis=0)
-    path = [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()] for T in data.c2w]
+    path = [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()] for T in cameras]
+    default = model_name(rec_id) + ('' if args.method == 'splats' else f' {args.method}')
     meta = {
-        'name': args.name or model_name(rec_id),
+        'name': args.name or default,
         'recording': rec_id,
         'created': datetime.datetime.now().isoformat(timespec='seconds'),
         'splats': int(len(means)),
         'frame': json.loads((dataset / 'frames.json').read_text())['fixed_frame'],
         'bounds': {'min': np.round(lo, 2).tolist(), 'max': np.round(hi, 2).tolist()},
         'floor_z': 0.0,
-        'poses': data.pose_source,
-        'images': len(data.frames),
-        'steps': args.steps,
-        'train_minutes': round(trainer.train_time / 60, 1),
         'web_file': web.name if web else 'scene.ply',
-        **stats,
+        **details,
         # camera positions and viewing directions in recording order, for "Fly camera path"
         'path': path,
     }
     (model / 'meta.json').write_text(json.dumps(meta))
-    del trainer
-    torch.cuda.empty_cache()
 
 
 def upload(args, rec_id: str, model: Path):
@@ -152,7 +195,7 @@ def upload(args, rec_id: str, model: Path):
 
 
 def cmd_upload(args):
-    upload(args, args.recording, Path(args.work) / args.recording / 'model')
+    upload(args, args.recording, model_dir(Path(args.work) / args.recording, args.method))
 
 
 def main(argv=None):
@@ -182,6 +225,13 @@ def main(argv=None):
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)
     up.add_argument('--name')
+    bp.add_argument('--voxel', type=float, default=0.01,
+                    help='fusion, cloud: finest resolution in m (coarser if --max-splats is hit)')
+    for sp in (bp, up):
+        sp.add_argument('--method', choices=('splats', 'fusion', 'cloud'), default='splats',
+                        help='splats: photorealistic, needs many sharp photos (default); '
+                             'fusion: solid surface from the depth images, in minutes; '
+                             'cloud: only the measured points, on a loop closed path')
     for sp in (lp, bp, up):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')

@@ -5,21 +5,32 @@ camera_info topics, which come with every image, and every few seconds logs the 
 resolution, the size of the bag and the free disk space. It warns when the camera sends nothing
 or only 640x480 color, writes the color profile into recording.json for the web UI, and exits
 with code 3 when the disk gets too full, which makes entrypoint.sh close the bag.
+
+It also stores the trajectory of slam_toolbox with all loop closures applied to the past: the pose
+graph (corrected x, y of every scan so far) and the time and live pose of each scan. TF alone only
+has the correction that was valid at each moment. Both go into the bag as one JSON message on
+/env_reconstruction/slam_trajectory every few seconds; the last one counts.
 """
 
 import json
+import math
 import os
 from pathlib import Path
 import shutil
 import sys
 import time
 
+from geometry_msgs.msg import PoseWithCovarianceStamped
 from rcl_interfaces.msg import ParameterDescriptor
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import CameraInfo, Image
+from rclpy.qos import qos_profile_sensor_data, QoSProfile, ReliabilityPolicy
+from rclpy.serialization import deserialize_message
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import CameraInfo, Image, Imu, LaserScan
+from std_msgs.msg import String
+from visualization_msgs.msg import MarkerArray
 
 DISK_FULL_EXIT = 3
 
@@ -73,6 +84,25 @@ class ScanMonitor(Node):
         self.create_subscription(CameraInfo, color_topic, self.color, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, depth_info, self.depth_info, qos_profile_sensor_data)
         self.create_subscription(Image, depth_topic, self.depth, qos_profile_sensor_data, raw=True)
+        # what the SLAM needs; the infrared images themselves are too big to receive a second time
+        self.slam = {}
+        for name, msg_type, topic in (
+                ('lidar', LaserScan, '/scan'), ('wheels', Odometry, '/odom_wheel'),
+                ('gyro', Imu, '/camera0/gyro/sample'),
+                ('visual SLAM', Odometry, '/visual_slam/tracking/odometry')):
+            self.slam[name] = Stream()
+            self.create_subscription(msg_type, topic, self.slam[name], qos_profile_sensor_data,
+                                     raw=True)
+        # The graph comes 10 times a second and grows with the map: only the newest is kept, and it
+        # is decoded only when it is stored
+        self.graph = None
+        self.scans = []  # [stamp, x, y, yaw] of every scan slam_toolbox added, before corrections
+        self.create_subscription(MarkerArray, '/slam_toolbox/graph_visualization', self.on_graph,
+                                 QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE),
+                                 raw=True)
+        self.create_subscription(PoseWithCovarianceStamped, '/pose', self.on_pose, 50)
+        self.trajectory = self.create_publisher(String, '/env_reconstruction/slam_trajectory', 1)
+        self.create_timer(3.0, self.store_trajectory)
         self.started = time.monotonic()
         self.last_tick = self.started
         self.last_size = 0
@@ -80,6 +110,23 @@ class ScanMonitor(Node):
         self.exit_code = 0
         self.create_timer(self.period, self.tick)
         self.get_logger().info(f'Recording to {self.dir}')
+
+    def on_graph(self, raw):
+        self.graph = raw
+
+    def on_pose(self, msg):
+        p, q = msg.pose.pose.position, msg.pose.pose.orientation
+        self.scans.append([msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9,
+                           round(p.x, 4), round(p.y, 4), round(2 * math.atan2(q.z, q.w), 5)])
+
+    def store_trajectory(self):
+        if self.graph is None or not self.scans:
+            return
+        markers = deserialize_message(self.graph, MarkerArray).markers
+        nodes = [[m.id, round(m.pose.position.x, 4), round(m.pose.position.y, 4)] for m in markers
+                 if m.ns == 'slam_toolbox' and m.action == m.ADD]
+        self.trajectory.publish(String(data=json.dumps(
+            {'nodes': nodes, 'scans': self.scans}, separators=(',', ':'))))
 
     def tick(self):
         now = time.monotonic()
@@ -98,6 +145,17 @@ class ScanMonitor(Node):
             f'color {self.color.width}x{self.color.height} {color_rate:4.1f} Hz | '
             f'depth {self.depth.width}x{self.depth.height} {depth_rate:4.1f} Hz | '
             f'bag {size / 1e9:.2f} GB (+{speed / 1e6:.1f} MB/s) | {free / 1e9:.0f} GB free')
+
+        self.get_logger().info('SLAM input: ' + ' | '.join(
+            f'{name} {stream.take_rate(period):.0f} Hz' for name, stream in self.slam.items()))
+        if self.slam['lidar'].total and not (self.graph and self.scans) \
+                and now - self.started > 15:
+            self.get_logger().warn('No pose graph from slam_toolbox (2D SLAM): its loop closed '
+                                   'trajectory will be missing.')
+        silent = [name for name, stream in self.slam.items() if not stream.total]
+        if silent and now - self.started > 15:
+            self.get_logger().warn(f'Nothing received from: {", ".join(silent)}. The SLAM cannot '
+                                   'be run again from this recording without it.')
 
         if not self.color.total and now - self.started > 15:
             self.get_logger().warn('No camera images yet: is Navigation running?')

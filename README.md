@@ -31,13 +31,20 @@ robot: models/<name>/scene.sog ──> 3D Scans tab (Spark renderer in the brows
    come back to where you started. Driving the same route twice in opposite directions helps a lot.
 4. Stop Environment Reconstruction. The recording appears in the 3D Scans tab.
 
-What is recorded (about 8–9 MB/s, so 5 GB per 10 minutes):
+What is recorded (about 32 MB/s, so 1.9 GB per minute; `RECORD_STEREO=false` saves more than half):
 
 | Topic | |
 |---|---|
 | `/camera0/color/image_raw/compressed`, `/camera0/color/camera_info` | JPEG color, 15 Hz |
-| `/env_reconstruction/depth`, `/camera0/depth/camera_info` | raw 16 bit depth, 5 Hz (`DEPTH_RATE`), throttled from the RealSense splitter's output, i.e. only frames with the IR emitter on |
+| `/env_reconstruction/depth`, `/camera0/depth/camera_info` | raw 16 bit depth, 15 Hz (`DEPTH_RATE`), as NVBLOX uses it, throttled from the RealSense splitter's output, i.e. only frames with the IR emitter on |
 | `/tf`, `/tf_static`, `/odometry/filtered` | robot and camera poses |
+| `/env_reconstruction/slam_trajectory` | the path of the 2D SLAM (slam_toolbox) with every loop closure applied to the past, every 3 s; the last message counts |
+| `/scan`, `/odom_wheel`, `/camera0/gyro/sample`, `/camera0/accel/sample`, `/visual_slam/tracking/odometry` | the inputs of the SLAM, to run it again |
+| `/camera0/realsense_splitter_node/output/infra_1`, `infra_2`, `/camera0/infra1/camera_info`, `infra2` | stereo images of the visual SLAM, 30 Hz, about 18 MB/s (`RECORD_STEREO`) |
+
+When the recording ends, the log lists messages and rate per topic and warns about missing topics.
+The path needs the 2D SLAM of Navigation to run during the scan. `--method cloud` uses it when the
+recording has one, otherwise it finds loop closures in the photos.
 
 The container log (Shell or log tail on the feature card) shows every 10 s the image rates, the
 resolution, the bag size and the free disk space. It warns when no images arrive or the color is
@@ -104,6 +111,43 @@ Useful options (`./envrec.sh build --help`):
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
 
+### The simple method: `--method fusion`
+
+```bash
+./envrec.sh build --robot ROBOT:8080 --recording 0003_20261222-201500 --method fusion
+```
+
+It averages all depth images into one solid surface and colours it from the keyframes. There is no
+COLMAP and no training, so it takes a few minutes. The result is in `work/<recording>/model_fusion/`
+and doesn't replace a trained model. It opens in the same 3D Scans tab.
+
+| | `splats` (default) | `fusion` |
+|---|---|---|
+| Needs | many sharp, overlapping photos | depth images and the robot's poses |
+| Looks best | close to the robot's path | from anywhere, also from above |
+| Detail | photorealistic | about 1-2 cm, coarser in large rooms (`--voxel`, `--max-splats`) |
+| Missing | nothing, but badly seen areas turn into fog | windows, mirrors, areas beyond 4 m or never seen |
+
+To upload it again: `./envrec.sh upload ... --method fusion`.
+
+### Point cloud with loop closures: `--method cloud`
+
+```bash
+./envrec.sh build --robot ROBOT:8080 --recording 0003_20261222-201500 --method cloud
+```
+
+Shows only what the camera measured: nothing is trained or filled in. The live `map -> odom`
+correction jumps when the robot's SLAM closes a loop, and everything recorded before keeps its old
+pose. So the whole path is solved again: smooth odometry, plus loop closures found by matching photos
+of the same place, in one pose graph. Then all depth images go into one cloud, coloured by the photos.
+The result is in `work/<recording>/model_cloud/`:
+
+| File | |
+|---|---|
+| `cloud.ply` | the full point cloud with RGB colours, for CloudCompare, MeshLab or Open3D |
+| `scene.ply`, `scene.sog` | evenly thinned (`--max-splats`), as small round splats for the 3D Scans tab |
+| `trajectory.json` | the corrected camera path in the `map` frame |
+
 ## 3. View it (browser)
 
 In the **3D Scans** tab:
@@ -126,7 +170,7 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, COLMAP, gsplat 1.5.3, splat-transform),
-                        envrec.sh, envrec/ (bagdata, sfm, train, export, robot)
+                        envrec.sh, envrec/ (bagdata, sfm, train, fuse, slam, cloud, export, robot)
 ```
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
