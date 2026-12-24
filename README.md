@@ -108,6 +108,29 @@ Options (`./envrec.sh build --help`):
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
 
+### All steps in the browser
+
+```bash
+./envrec.sh gui --robot ROBOT:8080     # then open http://localhost:8090
+```
+
+The page runs the same steps as `build`, one by one or all together, and shows what each one makes:
+
+| Step | Shows |
+|---|---|
+| Recording | the recordings on the robot and on this PC; downloads one |
+| Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
+| Point cloud | the dots; spacing and depth range can be set |
+| Find objects | every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
+| Check objects | the 3D boxes, and a list with the objects of one kind in one row that unfolds; a click on its title minimizes it. Click an object to see its photos; rename it (F2 or double-click) or delete it (Del); Ctrl+Z undoes, deleted ones can be restored. *Min. confidence* hides unsure objects and can delete them together |
+| Upload | sends the model with your changes to the robot |
+
+Changes are saved at once in `model_nvblox/found/`, next to what the analysis found; `./envrec.sh upload`
+sends them too. Building the dots or finding the objects again removes them (the page asks first).
+`envrec.sh` needs no `sudo` if you are in the `docker` group (`sudo usermod -aG docker $USER`, once).
+The page has no password and is only reachable from this PC (`--host 0.0.0.0` opens it to the network,
+`--port` changes the port). Ctrl+C in the terminal stops it, and a step that is running.
+
 ### Floor, walls and objects
 
 `build` ends with an analysis of the scan. If it fails, the model is uploaded without it. For a
@@ -174,7 +197,8 @@ In the **3D Scans** tab:
 - **Build up** plays the scan again: the dots appear in the order in which the camera saw them, with the
   robot at its place. You can turn and zoom meanwhile.
 - **Objects**: a click on a box's object, in the model or in the list, selects it, shows its size and
-  flies there. A second click in the list, or a click beside it, goes back to all of them.
+  flies there. Several of a kind share one row of the list that unfolds, and a click on the list's title folds all
+  of it. A second click in the list, or a click beside it, goes back to all of them.
 - **Photos of an object**: the selected object shows up to three photos it was found in (top left), from
   different directions if there are any, with the confidence of each and its angle to the first. Click one to see the whole photo with the outline.
 - **Cut box**: drag the six white dots to cut the model open from any side.
@@ -435,7 +459,8 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, names, export, robot)
+                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, names, export, robot, gui);
+                        envrec/web/: page of the GUI. web/scans/ are copies of feature_manager's
 docs/                   figures of this README and the script that draws them
 ```
 

@@ -19,6 +19,8 @@ import copy
 import json
 import logging
 from pathlib import Path
+import re
+import shutil
 import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
@@ -278,11 +280,11 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
     return things
 
 
-def outline(found: Found, size) -> List[List[List[float]]]:
-    """The mask's outline as polygons, x and y as 0..1 of the photo."""
-    w, h = size
-    mask = np.unpackbits(found.mask, count=w * h).reshape(h, w)
-    if found.rough:
+def outline(mask: np.ndarray, rough: bool = False) -> List[List[List[float]]]:
+    """The mask's outline as polygons, x and y as 0..1 of the photo. rough: only a box around it."""
+    mask = mask.astype(np.uint8)
+    h, w = mask.shape
+    if rough:
         x, y, bw, bh = cv2.boundingRect(mask)
         lines = [np.array([[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]])]
     else:
@@ -315,9 +317,11 @@ def pick_views(thing: Thing, dots: np.ndarray, center, photos: List[Dict], size)
     while len(chosen) < min(VIEWS, len(mine)):
         rest = [i for i in range(len(mine)) if i not in chosen]
         chosen.append(max(rest, key=lambda i: apart[i, chosen].min()))
+    w, h = size
     return [{'photo': photos[mine[i].photo]['number'], 'label': mine[i].word,
              'score': round(float(mine[i].score), 2), 'turn': round(float(apart[i, chosen[0]])),
-             'outline': outline(mine[i], size)} for i in chosen]
+             'outline': outline(np.unpackbits(mine[i].mask, count=w * h).reshape(h, w), mine[i].rough)}
+            for i in chosen]
 
 
 def touching(p: np.ndarray, a: np.ndarray, b: np.ndarray, reach: float) -> bool:
@@ -610,6 +614,7 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     if len(photos) != len(meta['path']):
         LOG.warning('The model was built from %d photos, the recording gives %d: is it the same?',
                     len(meta['path']), len(photos))
+    steps = Steps(model.parent / 'steps')
     find = name = None
     if objects:
         try:
@@ -617,7 +622,10 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
             finder = Finder(groups(words) if words else None)
 
             def find(photo):
-                return finder(rec.decode_photo(photo['jpeg']))
+                image = rec.decode_photo(photo['jpeg'])
+                found = finder(image)
+                steps.photo(photo['number'], image, found)
+                return found
         except (ImportError, OSError) as err:   # no internet on the first run, or an old image
             LOG.warning('No objects, only floor and walls. The object detector did not load '
                         '(internet needed once; after an update run ./envrec.sh setup): %s', err)
@@ -632,7 +640,9 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
                 finder = None                   # both together are too much for 8 GB
                 torch.cuda.empty_cache()
                 namer = Namer()
-            return namer([(rec.decode_photo(f['jpeg']), m) for f, m in views], guess)
+            answer = namer([(rec.decode_photo(f['jpeg']), m) for f, m in views], guess)
+            steps.name(guess, *answer)
+            return answer
     info = rec.depth_info
     scene, segment, seen = analyse(
         p, photos, rec.K, rec.size, poses, np.array([n['stamp'] for n in nodes]),
@@ -647,15 +657,78 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     LOG.info('Scene analysis: %.1f min', (time.time() - t0) / 60)
 
 
+class Steps:
+    """What the analysis finds on its way, for the GUI to show meanwhile: the photos, and per line of
+    steps.jsonl the detections in a photo or the name given to an object."""
+
+    def __init__(self, folder: Path):
+        self.folder = folder
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in [*folder.glob('photo_*.jpg'), *folder.glob('steps.jsonl')]:
+            old.unlink()
+
+    def write(self, line: Dict):
+        with open(self.folder / 'steps.jsonl', 'a') as fh:
+            fh.write(json.dumps(line) + '\n')
+
+    def photo(self, number: int, image: np.ndarray, found: List[Dict]):
+        cv2.imwrite(str(self.folder / f'photo_{number:04d}.jpg'), image[..., ::-1],
+                    [cv2.IMWRITE_JPEG_QUALITY, 85])
+        self.write({'photo': number, 'found': [
+            {'label': d['label'], 'score': round(float(d['score']), 2), 'outline': outline(d['mask'])}
+            for d in found]})
+
+    def name(self, guess: List[str], word: str, piece: bool, sure: float):
+        self.write({'guess': guess, 'name': word or None, 'piece': bool(piece),
+                    'sure': round(float(sure), 2)})
+
+
 def scene_files(model: Path) -> List[str]:
-    """What the analysis has written for this model, scene.json last."""
-    names = ['points.bin', *sorted(f.name for f in model.glob('photo_*.jpg')), 'scene.json']
-    return [name for name in names if (model / name).exists()]
+    """The files of the analysis to upload, scene.json last. Only photos of objects that are left."""
+    if not (model / 'scene.json').exists() or not (model / 'points.bin').exists():
+        return []
+    objects = json.loads((model / 'scene.json').read_text())['objects']
+    photos = {f'photo_{view["photo"]:04d}.jpg' for o in objects for view in o.get('views', ())}
+    return ['points.bin', *sorted(f for f in photos if (model / f).exists()), 'scene.json']
 
 
 def clear(model: Path):
-    for name in scene_files(model):
-        (model / name).unlink()
+    """Remove the analysis of this model, with the changes made to it."""
+    for file in [model / 'scene.json', model / 'points.bin', *model.glob('photo_*.jpg'),
+                 *(model / 'found').glob('*')]:
+        file.unlink(missing_ok=True)
+
+
+def read_edits(model: Path) -> Dict:
+    file = model / 'found' / 'edits.json'
+    return json.loads(file.read_text()) if file.exists() else {'names': {}, 'deleted': []}
+
+
+def edit(model: Path, names: Dict[str, str], deleted: List[int]):
+    """Rename and delete objects, given by their segment. Always counted from what the analysis found,
+    which is kept in found/: nothing is lost, and an empty edit brings everything back."""
+    found = model / 'found'
+    found.mkdir(exist_ok=True)
+    for name in ('points.bin', 'scene.json'):
+        if not (found / name).exists():
+            shutil.copy2(model / name, found / name)
+    scene = json.loads((found / 'scene.json').read_text())
+    known = {o['segment'] for o in scene['objects']}
+    if not known.issuperset(deleted) or not known.issuperset(map(int, names)):
+        raise ValueError('No such object: was the scan analysed again meanwhile?')
+    scene['objects'] = [o for o in scene['objects'] if o['segment'] not in deleted]
+    for o in scene['objects']:
+        if str(o['segment']) in names:
+            o['name'] = names[str(o['segment'])]
+            o['label'] = re.sub(r'\s+\d+$', '', o['name']).lower()    # "Chair 2" is a chair
+    data = np.frombuffer((found / 'points.bin').read_bytes(), '<u2').copy()
+    segment = data[:len(data) // 2]             # a view: the dots of deleted objects are "other" now
+    segment[np.isin(segment, deleted)] = OTHER
+    for name, content in (('points.bin', data.tobytes()), ('scene.json', json.dumps(scene).encode()),
+                          ('found/edits.json', json.dumps({'names': names, 'deleted': deleted}).encode())):
+        part = model / (name + '.part')
+        part.write_bytes(content)
+        part.replace(model / name)
 
 
 def write_scene(folder: Path, scene: Dict, segment: np.ndarray, seen: np.ndarray):

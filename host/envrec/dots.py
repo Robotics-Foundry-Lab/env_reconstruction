@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from .bagdata import Recording
 from .export import write_cloud
 from .geometry import invert
-from .path import camera_path, posed_photos
+from .path import camera_path, posed_photos, save_path
 
 LOG = logging.getLogger('envrec.dots')
 
@@ -53,7 +53,11 @@ def fuse(rec: Recording, nodes: List[Dict], poses: np.ndarray, voxel: float, max
     sensor = Sensor.from_camera(K[0, 0], K[1, 1], K[0, 2], K[1, 2],
                                 rec.depth_info.width, rec.depth_info.height)
     pose = {n['stamp']: T for n, T in zip(nodes, poses)}
-    for stamp, depth in rec.depth_images(pose):
+    last = time.time()
+    for k, (stamp, depth) in enumerate(rec.depth_images(pose)):
+        if time.time() - last > 5:
+            last = time.time()
+            LOG.info('  fusing: depth image %d of %d', k + 1, len(pose))
         mapper.add_depth_frame(tensor(np.where(depth > 0.2, depth, 0)),
                                tensor(pose[stamp]).cpu(), sensor)
     return mapper
@@ -226,6 +230,7 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
          for n, T in zip(nodes, poses)]))
+    save_path(out / 'path.json', nodes, poses, loops)
     LOG.info('%d dots, %.0f mm apart, %.1f min', len(p), 1000 * voxel, (time.time() - t0) / 60)
     return {'points': p, 'cameras': [f['T'] for f in photos], 'frame': rec.fixed, 'loops': loops,
             'depth_images': len(use), 'minutes': (time.time() - t0) / 60}

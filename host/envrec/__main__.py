@@ -6,13 +6,16 @@
   envrec analyse --robot 192.168.1.50:8080 --recording 0003_20261222-201500   (floor, walls,
                                                 objects of a model that was built before)
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
+  envrec gui    [--robot 192.168.1.50:8080]   (all of this in the browser, and editing the objects)
 
 Work folder per recording:
   work/<recording>/bag/            the downloaded recording (not downloaded twice)
   work/<recording>/model_nvblox/   cloud.ply (the point cloud, also for the web UI),
                                    trajectory.json (smooth path), preview.jpg, meta.json,
                                    scene.json, points.bin and photo_*.jpg
-                                   (floor, walls, objects and photos of them)
+                                   (floor, walls, objects and photos of them),
+                                   path.json (the path before and after the correction, for the GUI)
+  work/<recording>/steps/          what the analysis found in each photo, for the GUI
 """
 
 import argparse
@@ -44,6 +47,25 @@ def cmd_list(args):
               f'{", ".join(r.get("models") or [])}')
     if state['models']:
         print('\nModels on the robot: ' + ', '.join(m['name'] for m in state['models']))
+
+
+def cmd_download(args):
+    from .robot import Robot
+    root = Path(args.work) / args.recording
+    root.mkdir(parents=True, exist_ok=True)
+    Robot(args.robot).download(args.recording, root)
+
+
+def cmd_path(args):
+    from .bagdata import Recording
+    from .path import camera_path, save_path
+    root = Path(args.work) / args.recording
+    save_path(root / MODEL / 'path.json', *camera_path(Recording(root / 'bag')))
+
+
+def cmd_gui(args):
+    from .gui import serve
+    serve(Path(args.work), args.robot, args.host, args.port)
 
 
 def cmd_build(args):
@@ -140,6 +162,8 @@ def upload(args, rec_id: str, model: Path):
     files += scene_files(model)
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
+    (model.parent / 'uploaded.json').write_text(json.dumps(
+        {'time': time.time(), 'robot': args.robot, 'name': meta['name']}))
     LOG.info('Uploaded "%s": open the 3D Scans tab on the robot', meta['name'])
 
 
@@ -179,13 +203,24 @@ def main(argv=None):
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)
     up.add_argument('--name')
-    for sp in (lp, bp, an, up):
+    dl = sub.add_parser('download', help='only download a recording')
+    dl.add_argument('--robot', required=True)
+    dl.add_argument('--recording', required=True)
+    pa = sub.add_parser('path', help='only the corrected camera path of a downloaded recording')
+    pa.add_argument('--recording', required=True)
+    gu = sub.add_parser('gui', help='run and check every step in the browser, edit the objects')
+    gu.add_argument('--robot', help='address of the robot; can be entered in the GUI too')
+    gu.add_argument('--port', type=int, default=8090)
+    gu.add_argument('--host', default='127.0.0.1',
+                    help='default: only this PC. 0.0.0.0: everyone in the network, there is no password')
+    for sp in (lp, bp, an, up, dl, pa, gu):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         datefmt='%H:%M:%S', stream=sys.stdout)
-    {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload}[args.cmd](args)
+    {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload,
+     'download': cmd_download, 'path': cmd_path, 'gui': cmd_gui}[args.cmd](args)
 
 
 if __name__ == '__main__':

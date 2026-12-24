@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Environment Reconstruction</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 1 2 4.5v7L8 15l6-3.5v-7z' fill='%232563eb'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="style.css">
+  <script type="importmap">{ "imports": {
+    "three": "./vendor/three-r180/three.module.min.js", "three/addons/": "./vendor/three-r180/addons/"
+  } }</script>
+</head>
+<body>
+  <header class="top">
+    <h1>Environment Reconstruction</h1>
+    <label>Recording <select id="recording"></select></label>
+    <form id="robot"><label>Robot <input name="address" placeholder="192.168.0.15:8080" autocomplete="off" spellcheck="false"></label>
+      <button class="btn">Connect</button><span id="robot-state" role="status"></span></form>
+  </header>
+  <main>
+    <nav class="steps" aria-label="Steps">
+      <ol id="steps"></ol>
+      <div class="all"><button type="button" class="btn primary" id="run-all"></button><button type="button" class="btn danger" id="cancel" hidden>Stop</button></div>
+      <p id="message" role="alert"></p>
+    </nav>
+    <section class="stage">
+      <div id="view">
+        <div id="canvas"></div>
+        <div class="scans-object-labels" id="labels"></div>
+        <div class="corner">
+          <div class="bar" id="bar">
+            <div class="segmented" id="color" data-need="dots" role="group" aria-label="Colour of the dots">
+              <button type="button" data-color="photo">Photo</button><button type="button" data-color="height">Height</button><button type="button" data-color="parts" title="One colour per object, wall, floor and ceiling">Parts</button>
+            </div>
+            <label class="slider" data-need="dots">Dot size <input type="range" id="size" min="0.5" max="4" step="0.1" value="1.5"></label>
+            <label class="slider" data-need="dots">Hide above <input type="range" id="above" step="0.05"><output id="above-value"></output></label>
+            <label class="check" data-need="cloud"><input type="checkbox" id="show-cloud"> Dots</label>
+            <label class="check" data-need="objects"><input type="checkbox" id="show-boxes"> Boxes</label>
+            <button type="button" class="btn" id="view-top">Top view</button>
+            <button type="button" class="btn" id="view-reset">Reset view</button>
+          </div>
+          <div class="bar paths" id="paths">
+            <label class="check"><input type="checkbox" data-path="smooth"><i></i> Corrected path</label>
+            <label class="check"><input type="checkbox" data-path="live"><i></i> Live, as driven</label>
+            <label class="check"><input type="checkbox" data-path="odom"><i></i> Odometry only</label>
+          </div>
+          <section class="scans-photos" id="photos" aria-label="Photos of the selected object" hidden>
+            <header><strong></strong><span></span></header><div class="scans-photos-row"></div>
+          </section>
+        </div>
+        <div class="empty" id="empty"><p></p></div>
+      </div>
+      <div id="finder" hidden>
+        <div class="big" id="big"></div>
+        <div class="strip" id="strip"></div>
+      </div>
+      <div class="segmented" id="find-view" role="group" aria-label="Show" hidden>
+        <button type="button" data-view="photos">Photos</button><button type="button" data-view="model">3D</button>
+      </div>
+      <details class="log" id="log"><summary><span id="log-title">Log</span><progress id="progress" hidden></progress></summary><pre tabindex="0"></pre></details>
+    </section>
+    <aside class="side" id="side" hidden>
+      <div id="names">
+        <h2>Names</h2>
+        <p class="hint">When all photos are searched, a language model looks at the best photos of each object and corrects its name.</p>
+        <ul></ul>
+      </div>
+      <div id="objects">
+        <header><button type="button" class="fold" id="fold" aria-controls="object-list"><h2></h2></button><button type="button" class="btn sm" id="undo" title="Undo (Ctrl+Z)">Undo</button></header>
+        <div id="object-body">
+        <p class="hint">Click an object to see its photos. <kbd>F2</kbd> or double-click renames, <kbd>Del</kbd> deletes, arrow keys move on.</p>
+        <label class="slider">Min. confidence <input type="range" id="sure" min="0" max="0.95" step="0.05" value="0"><output id="sure-value"></output></label>
+        <button type="button" class="btn sm danger" id="delete-hidden" hidden></button>
+        <ul id="object-list"></ul>
+        <details id="deleted" hidden><summary></summary><ul></ul></details>
+        </div>
+        <p class="saved" id="saved" role="status"></p>
+      </div>
+    </aside>
+  </main>
+  <dialog class="photo" id="photo" aria-label="Photo of the object">
+    <div class="scans-photo-view"></div>
+    <footer><p></p><button type="button" class="btn" data-step="-1" aria-label="Previous photo">‹</button><button type="button" class="btn" data-step="1" aria-label="Next photo">›</button><button type="button" class="btn" data-close>Close</button></footer>
+  </dialog>
+  <script type="module" src="gui.js"></script>
+</body>
+</html>

@@ -23,8 +23,8 @@ class Robot:
         self.port = parts.port or 8080
         self.base = f'http://{self.host}:{self.port}'
 
-    def state(self) -> Dict:
-        with urllib.request.urlopen(f'{self.base}/api/reconstruction', timeout=20) as res:
+    def state(self, timeout: float = 20) -> Dict:
+        with urllib.request.urlopen(f'{self.base}/api/reconstruction', timeout=timeout) as res:
             return json.load(res)
 
     def recording(self, rec_id: str) -> Dict:

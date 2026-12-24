@@ -8,6 +8,7 @@ odometry, which drifts but never jumps, in a pose graph: a path without jumps th
 
 import json
 import logging
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -150,6 +151,25 @@ def camera_path(rec: Recording) -> Tuple[List[Dict], np.ndarray, bool]:
     LOG.warning('This recording has no SLAM trajectory (Lidar SLAM off, or an old recorder): '
                 'using the live path, which jumps when a loop closes')
     return nodes, np.array([n['live'] for n in nodes]), False
+
+
+def save_path(file: Path, nodes: List[Dict], poses: np.ndarray, loops: bool):
+    """The camera's way as the GUI shows it: by odometry alone, live with its jumps, and corrected."""
+    odom, live = np.array([n['odom'] for n in nodes]), np.array([n['live'] for n in nodes])
+    shift = live @ _inv(odom)                   # map -> odom: changes whenever the SLAM corrects
+    here = np.einsum('nij,nj->ni', shift[1:], odom[1:, :, 3]) - np.einsum(
+        'nij,nj->ni', shift[:-1], odom[1:, :, 3])
+    way = np.linalg.norm(np.diff(poses[:, :3, 3], axis=0), axis=1)
+    moved = np.linalg.norm(poses[:, :3, 3] - live[:, :3, 3], axis=1)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({
+        'loops': loops, 'length': round(float(way.sum()), 2),
+        'seconds': round(nodes[-1]['stamp'] - nodes[0]['stamp'], 1),
+        'jumps': int((np.linalg.norm(here, axis=1) > 0.02).sum()),
+        'moved': {'median': round(float(np.median(moved)), 4), 'max': round(float(moved.max()), 4)},
+        'odom': np.round((shift[0] @ odom)[:, :3, 3], 3).tolist(),
+        'live': np.round(live[:, :3, 3], 3).tolist(),
+        'smooth': np.round(poses[:, :3, 3], 3).tolist()}))
 
 
 def posed_photos(rec: Recording, nodes: List[Dict], poses: np.ndarray) -> List[Dict]:

@@ -4,12 +4,21 @@
 #   ./envrec.sh list  --robot ROBOT:8080                recordings on the robot
 #   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (a few min)
 #   ./envrec.sh analyse --robot ROBOT:8080 --recording ID  floor, walls, objects of a built model
+#   ./envrec.sh gui   [--robot ROBOT:8080]              all steps in the browser, edit the objects
 #   ./envrec.sh build --help                            all options
 #   ./envrec.sh update --robot ROBOT:8080               get the newest pipeline from the robot
 set -e
 cd "$(dirname "$0")"
-export HOST_UID=$(id -u) HOST_GID=$(id -g)
+# work/ belongs to you, also with sudo or after the switch of the group below
+export HOST_UID=${HOST_UID:-${SUDO_UID:-$(id -u)}} HOST_GID=${HOST_GID:-${SUDO_GID:-$(id -g)}}
 mkdir -p work   # before any container starts, or Docker creates it as root
+
+# Added to the docker group, but not logged in again since: switch to the group for this run
+if [ -z "$ENVREC_GROUP" ] && [ -S /var/run/docker.sock ] && [ ! -w /var/run/docker.sock ] \
+    && command -v sg >/dev/null && getent group docker | cut -d: -f4 | tr , '\n' | grep -qx "$(id -un)"; then
+  export ENVREC_GROUP=1
+  exec sg docker -c "$(printf '%q ' "./$(basename "$0")" "$@")"
+fi
 
 case "$1" in
   setup)
@@ -23,7 +32,7 @@ case "$1" in
     echo "Updated. Run ./envrec.sh setup if the Dockerfile changed."
     ;;
   ""|-h|--help)
-    sed -n '2,9p' "$0"
+    sed -n '2,10p' "$0"
     ;;
   *)
     docker compose run --rm envrec "$@"
