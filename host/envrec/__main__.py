@@ -1,4 +1,4 @@
-"""envrec: NVBLOX dots from a recording of Environment Reconstruction.
+"""envrec: NVBLOX dots from a recording of Environment Recording.
 
   envrec list   --robot 192.168.1.50:8080
   envrec build  --robot 192.168.1.50:8080 --recording 0003_20261222-201500 [--name "Kitchen"]
@@ -83,7 +83,7 @@ def cmd_build(args):
         'images': len(result['cameras']),
         'depth_images': result['depth_images'],
         'voxel': args.voxel,
-        'train_minutes': round(result['minutes'], 1),
+        'build_minutes': round(result['minutes'], 1),
         # camera positions and viewing directions in recording order, for "Fly camera path"
         'path': [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()]
                  for T in result['cameras']],

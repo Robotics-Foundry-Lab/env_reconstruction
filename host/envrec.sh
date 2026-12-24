@@ -1,5 +1,5 @@
 #!/bin/bash
-# NVBLOX dots (3D point clouds) from recordings of the robot's Environment Reconstruction feature.
+# NVBLOX dots (3D point clouds) from recordings of the robot's Environment Recording feature.
 #   ./envrec.sh setup                                   build the Docker image (once, ~10 min)
 #   ./envrec.sh list  --robot ROBOT:8080                recordings on the robot
 #   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (a few min)

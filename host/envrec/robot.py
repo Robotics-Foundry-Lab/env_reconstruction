@@ -36,7 +36,7 @@ class Robot:
     def download(self, rec_id: str, target: Path):
         rec = self.recording(rec_id)
         if rec['state'] == 'recording':
-            raise SystemExit(f'{rec_id} is still recording: stop Environment Reconstruction first')
+            raise SystemExit(f'{rec_id} is still recording: stop Environment Recording first')
         if rec['state'] == 'incomplete':
             LOG.warning('%s was not closed properly (power cut?): its bag may be unreadable', rec_id)
         files: List[Dict] = rec['files']

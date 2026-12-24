@@ -12,25 +12,38 @@ The work is split in two:
 | Robot (Jetson) | records camera images and TF while the feature runs | `.devcontainer/`, `entrypoint.sh`, `src/env_reconstruction` |
 | PC with an NVIDIA GPU | turns a recording into a point cloud and uploads it to the robot | `host/` |
 
+```mermaid
+flowchart TB
+    subgraph robot1["Robot, while driving"]
+        direction LR
+        nav["Navigation:<br/>camera, lidar, SLAM"] --> rec["Environment Recording"] --> bag[("recordings/&lt;id&gt;/bag")]
+    end
+    subgraph pc["PC with GPU: envrec.sh build"]
+        direction LR
+        path["correct<br/>the path"] --> fuse["fuse the<br/>depth images"] --> dots["surface voxels<br/>become dots"] --> col["colours from<br/>the photos"]
+    end
+    subgraph robot2["Robot, afterwards"]
+        direction LR
+        model[("models/&lt;name&gt;/cloud.ply")] --> tab["3D Scans tab<br/>in the browser"]
+    end
+    robot1 -- "download over Wi-Fi" --> pc -- "upload over Wi-Fi" --> robot2
 ```
-robot: Navigation (RealSense, TF) ──> env_reconstruction ──> recordings/<id>/bag  (mcap)
-                                                                   │  HTTP (feature manager :8080)
-PC:    envrec.sh build: download ─> smooth path ─> NVBLOX ─> dots ─> colours from photos ─> .ply
-                                                                   │  HTTP upload
-robot: models/<name>/cloud.ply ──> 3D Scans tab (three.js points in the browser)
-```
+
+Sections 1 to 3 say how to use it, [How it works](#how-it-works) explains the path correction and
+how the point cloud is made.
 
 ## 1. Record a scan (robot)
 
 1. In the feature manager, start **Navigation**. Set **Camera color resolution** to `1280x720`:
    photos of 640x480 give visibly blurrier colours. **VSLAM and Lidar SLAM must be on**: the smooth
    path comes from the Lidar SLAM.
-2. Start **Environment Reconstruction**. Each start makes a new recording in
-   `recordings/<NNNN>_<date>/`. Stopping the feature closes it.
+2. Start **Environment Recording** (this repo's container). It only records, the
+   model is built on the PC. Each start makes a new recording in `recordings/<NNNN>_<date>/`.
+   Stopping the feature closes it.
 3. Drive slowly (0.2–0.3 m/s, turn slowly) through the area. The color camera has a rolling
    shutter, so fast turns smear the images. Look at things from several sides and close loops:
    come back to where you started. Driving the same route twice in opposite directions helps a lot.
-4. Stop Environment Reconstruction. The recording appears in the 3D Scans tab.
+4. Stop Environment Recording. The recording appears in the 3D Scans tab.
 
 What is recorded, only what the PC pipeline needs (about 8 MB/s, so 0.5 GB per minute):
 
@@ -72,14 +85,9 @@ Build a recording. **Copy build command** in the 3D Scans tab gives this line:
 ./envrec.sh build --robot ROBOT:8080 --recording 0003_20261222-201500 --name "Kitchen"
 ```
 
-What it does (the log is also in `work/<recording>/envrec.log`):
-
-1. **download** the bag over Wi-Fi. A bag that is already there is not downloaded again.
-2. **smooth path**: the positions of all lidar scans after the last loop closure, joined by the
-   odometry in a pose graph. It has no jumps.
-3. **NVBLOX** fuses the depth images on this path. Images from fast turns (over 45°/s) are left out.
-4. **dots**: the surface voxels of NVBLOX, coloured from the sharpest and closest photos that see them.
-5. **upload** to the robot. `meta.json` goes last, so the tab lists the model only once it is complete.
+This downloads the bag (only once), corrects the path, fuses the depth images, makes and colours the
+dots, and uploads the model. `meta.json` goes last, so the tab lists the model only once it is
+complete. The log is also in `work/<recording>/envrec.log`.
 
 The result is in `work/<recording>/model_nvblox/`:
 
@@ -105,10 +113,30 @@ In the **3D Scans** tab:
 - **Orbit**: drag to rotate, right-drag to pan, wheel to zoom.
 - **Fly**: drag to look; W A S D to move; Q / E down and up; Shift for 4x speed; the wheel sets
   the speed. On a touch screen, one finger looks and two fingers move.
+  Phones get smaller boxes with short texts; the speed shows while flying or replaying.
 - **Top view** looks straight down onto the whole model, x to the right as on the map.
 - **Double-click** a point: orbit around it (in Fly mode: turn towards it).
-- **Measure**: click two points; the distance, its horizontal part and the height difference
-  appear. A third click starts a new measurement, Esc stops.
+- **Measure** (card at the top left) **> Distance**: click two points; the distance, its horizontal part and the height difference
+  appear. A third click starts a new measurement.
+- **Waypoints** (checkbox of the distance tool, off by default): every click adds a point, and the
+  length of each section and the total along all points appear, with the straight distance and the height
+  difference from start to end. Drag a point to move it or a line to add a point in between;
+  **Undo point** or Backspace removes the last one, **Reset** or Esc starts over.
+- **Measure > Area**: click the corners of a polygon; close it with a click on the first corner, a
+  double-click or Enter (Backspace removes the last corner). Shows the area in the polygon's own
+  plane, so walls and slopes work too, its floor plan and the perimeter. It says so when the
+  corners don't lie in one plane: the area is then that of the polygon projected onto its mean plane.
+- **Drag a corner** (or an end of a distance) over the model to move it; the values follow.
+- **Several areas**: click beside a finished area to start the next one, click on an area to
+  select it. The status line shows the selected area and the total (overlaps count twice). While
+  drawing, a click on another area's corner takes over exactly that corner. Areas stay until they
+  are deleted, the page is reloaded or another model is shown.
+- **Add a corner** to a closed area: drag an edge (e.g. at its white handle), or click it.
+- **Undo corner** removes the last corner while drawing, **Delete area** the selected area,
+  **Reset** / **Reset all** everything measured. Esc or the Delete key removes the
+  unfinished or selected one; with none left, Esc leaves the tool.
+- **Right-click**, or hold a finger still for half a second, while measuring: delete the corner or area under the mouse, or all areas, or add
+  a corner on an edge.
 - **Play path** replays the robot's recorded camera path; the timeline next to it moves along
   the path by hand, forwards and backwards, also while paused. Dragging the view or W A S D
   leaves the replay where it is.
@@ -127,11 +155,193 @@ Settings in the panel (remembered by the browser):
 | Hide above / Hide below | hide everything above or below a height: look into rooms from above, lift furniture off the floor |
 
 **Download** in the list of models gives the `cloud.ply` for CloudCompare and similar tools.
-Models are in the robot's `map` frame (x forward, y left, z up, metres). Models of the earlier
-Gaussian splatting pipeline (`scene.sog`) are still shown, with fewer settings.
+Models are in the robot's `map` frame (x forward, y left, z up, metres).
 
 The page needs WebGL 2 and loads the whole model, 15 bytes per point (about 4 MB per room at
 2 cm), over the robot's Wi-Fi.
+
+## How it works
+
+A depth image says how far away things are *from the camera*. To put hundreds of them together into
+one model, the pipeline has to know where the camera was for each one. An error of a few
+centimetres is enough to show a wall twice. So the work has two parts: first
+[the path](#the-path-of-the-camera), then [the point cloud](#from-depth-images-to-the-point-cloud).
+
+### The path of the camera
+
+#### Why the live path isn't good enough
+
+While driving, the robot knows its pose from two sources:
+
+- **Odometry** (`odom` → `base_footprint`): wheels, IMU and visual SLAM, fused by an EKF. It is
+  smooth and very accurate over short distances, but small errors add up: it *drifts*.
+- **Lidar SLAM** (`map` → `odom`, slam_toolbox): compares each lidar scan with the map and corrects
+  the drift. When the robot comes back to a known place, it finds a *loop closure*: "this scan was
+  taken where I was a minute ago". The error collected on the way is then spread over the whole loop.
+
+The live pose changes at once when a loop closes. It *jumps*. Everything recorded before the
+jump keeps the old, wrong pose:
+
+![Left: the live path drifts and jumps when the loop closes, and a wall appears twice. Right: the path after the pose graph has no jump and every wall appears once.](docs/path_correction.png)
+
+*A made-up lap with exaggerated drift, corrected by the real `path.py`. Black: the walls as the
+depth images would place them. Drawn by [docs/figures.py](docs/figures.py).*
+
+TF, and so the bag, only has the correction that was valid at each moment. The recorder therefore
+also stores where slam_toolbox puts **all** its earlier scans, every 3 s
+(`/env_reconstruction/slam_trajectory`). The last of these messages contains every loop closure of
+the recording, also for the scans before it.
+
+#### Two pose graphs
+
+A pose graph is a net of poses (*nodes*) and measurements between them (*edges*). Solving it means
+moving the nodes until they fit all measurements as well as possible, the precise ones more than the
+vague ones. Two graphs are involved:
+
+```mermaid
+flowchart TB
+    subgraph g1["Graph 1: slam_toolbox, live on the robot"]
+        direction LR
+        scans["lidar scans"] --> match["match with<br/>the map"] --> graph1["pose graph of<br/>all scans"]
+        scans --> loop["find<br/>loop closures"] --> graph1
+    end
+    subgraph g2["Graph 2: path.py, on the PC"]
+        direction LR
+        fix["corrected x, y<br/>of all scans"] --> graph2["pose graph:<br/>scans + odometry"]
+        odom["odometry<br/>between the scans"] --> graph2
+        graph2 --> smooth["pose of every<br/>depth image"]
+    end
+    g1 -- "slam_trajectory" --> g2
+```
+
+Graph 1 finds the loops. Graph 2 doesn't look for loops itself: they are already in the corrected
+positions. It is needed because those positions alone are not a camera path. There is only about
+one per 0.6 s, they are not exact to the millimetre, and slam_toolbox gives them without heading or time.
+The recorder adds the time and the live pose of each scan, and graph 2 joins them with the odometry:
+
+```mermaid
+flowchart LR
+    M(("map<br/>origin"))
+    S1(("scan 1")) == "odometry" ==> S2(("scan 2")) == "odometry" ==> S3(("scan 3")) == "odometry" ==> S4(("scan n"))
+    M -. "corrected position" .-> S1
+    M -.-> S2
+    M -.-> S3
+    M -.-> S4
+```
+
+| Edge | Measures | Assumed error (σ) |
+|---|---|---|
+| odometry, scan *i* → *i+1* | the motion between two scans | 3 mm + 5 % of the distance; 0.002 rad + 4 % of the turn |
+| SLAM, map origin → scan *i* | the position after all loop closures | 5 mm |
+| | the heading | 0.01 rad (0.6°) + 0.01 rad per cm that loop closures moved the scans within 1 m of path |
+
+The heading is the live one. It is right unless a loop closure turned the scan afterwards, and a
+turn also moves the scans nearby. So where scans moved a lot, the graph trusts the stored heading
+less and lets the odometry and the corrected positions decide.
+
+With the pose $T_i$ of scan $i$ and the measured motion $Z_{ij}$ from $i$ to $j$, the solver looks
+for the poses with the smallest sum of squared errors, each divided by its σ:
+
+```math
+\min_{T_1 \dots T_n} \sum_{(i,j)} \left\lVert \frac{\mathrm{Log}\left(Z_{ij}^{-1}\, T_i^{-1}\, T_j\right)}{\sigma_{ij}} \right\rVert^2
+```
+
+$T_i^{-1} T_j$ is the motion according to the path and $\mathrm{Log}$ writes its difference from the
+measured one as six numbers, three for the shift and three for the turn. `solve_graph()` does this
+with the Gauss-Newton method on sparse matrices, in at most 20 steps.
+
+#### From the scans to every depth image
+
+Between two scans, the odometry fills in the path. At each scan, the solved pose gives the
+correction that has to be put before the odometry, $C_i = T_i O_i^{-1}$ with the odometry pose $O_i$.
+For a depth image between two scans, both corrections are applied to its odometry pose and the two
+results are blended by time. The correction changes gradually this way, and never jumps. After the last
+stored scan the live pose is used: nothing was corrected any more.
+
+### From depth images to the point cloud
+
+```mermaid
+flowchart TB
+    depth["depth images<br/>at most 7.5 per second"] --> slow{"turning faster<br/>than 45°/s?"}
+    slow -- "yes" --> out1["left out"]
+    slow -- "no" --> tsdf["1. Fuse into voxels<br/>of 2 cm (TSDF)"]
+    path["corrected path"] --> tsdf
+    tsdf --> mesh["surface<br/>(mesh)"]
+    tsdf --> vox["2. Voxels behind the surface"]
+    mesh --> layer["keep the<br/>outer layer"]
+    vox --> layer --> small["drop loose pieces"] --> colour["3. Colour each dot from<br/>its best 4 photos"]
+    photos["sharpest photos"] --> colour
+    path --> colour
+    colour --> ply[("cloud.ply")]
+```
+
+#### 1. Fuse the depth images
+
+NVBLOX divides the room into cubes of 2 cm, the *voxels*. For each depth image it goes along
+the rays of the camera and writes into the voxels how far they are from the measured surface:
+positive in front of it, negative behind it. The value is cut off at 4 voxels (8 cm), and what lies
+deeper behind the surface stays unknown. Hence the name *truncated signed distance field* (TSDF). Each voxel keeps the weighted average over all
+images that saw it, so the noise of the single images averages out. The surface is where the
+distance changes its sign.
+
+Depth from 0.2 m to 4 m is used (`--max-depth`), as the camera gets much less accurate farther away.
+The live map forgets old images quickly to follow changes (maximum weight 5 per voxel). Here the
+maximum is 100, so that many more images are averaged.
+
+#### 2. Turn the surface into dots
+
+![Left: a floor and a wall as voxels with the fused distances. Right: the outer layer of voxels behind the surface becomes dots.](docs/surface_voxels.png)
+
+*Sketch from the side: a floor and a wall.*
+
+Each voxel at or behind the surface is a candidate, as in the live view. That alone would give
+walls several dots thick, so `dots.py` keeps only the outer layer: the voxels whose centre is
+between one voxel behind and half a voxel in front of the surface. This distance is measured straight
+to NVBLOX's mesh. The distance in the voxels runs along the camera ray, and seen at a flat angle it
+would leave holes in the floor. Then connected pieces with less than about 200 cm² of
+surface go: they are mostly noise floating in the air.
+
+Every remaining voxel gives one dot in its centre. That is why the dots lie on an even 2 cm grid.
+
+#### 3. Colour the dots
+
+NVBLOX can colour its map too, but leaves about a third of the surface grey. So the colours come
+straight from the photos:
+
+1. **Choose photos.** Whenever the camera has moved 12 cm or turned 6°, the sharpest image of the next
+   half second. For long recordings the steps grow, so that there are at most about 500 photos.
+2. **Find out who sees what.** Each dot is projected into each photo. It counts as seen only if its
+   distance matches the surface that NVBLOX sees from there, within 3 cm + 1 %. So a chair doesn't
+   print its colour onto the wall behind it.
+3. **Rate them.** Sharp photos, taken from close by and from the front, are better:
+   score = min(sharpness / median, 2)² · cos(viewing angle) / distance. Each dot keeps its best 4.
+4. **Match the brightness.** The camera's automatic exposure makes some photos brighter than others.
+   Each photo gets a factor that makes it agree with the others where they show the same dots.
+5. **Blend.** The colour is the average of the 4 photos, weighted by score³, so the best one
+   dominates.
+
+Dots that no photo sees take the colour of the nearest coloured dot within 8 cm. Without one, they
+are left out.
+
+### An example
+
+Recording 0004, a room driven through in 68 s (6 m of path):
+
+| Step | |
+|---|---|
+| Scans in the pose graph | 70, moved by loop closures by 0.4 cm (median), 1.2 cm at most |
+| Depth images | 955 recorded, thinned to 464; 8 of them left out because of fast turns |
+| Photos | 59 of 1016 colour images |
+| Result | 275,126 dots, 4.1 MB, built in 0.6 min |
+
+### Where to find it in the code
+
+| File in `host/envrec/` | |
+|---|---|
+| `bagdata.py`, `geometry.py` | read the bag, look up TF poses, choose the photos |
+| `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
+| `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
+| `export.py`, `robot.py` | write `cloud.ply`, download and upload |
 
 ## Files
 
@@ -143,6 +353,7 @@ recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
                         envrec.sh, envrec/ (bagdata, path, dots, export, robot)
+docs/                   figures of this README and the script that draws them
 ```
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
