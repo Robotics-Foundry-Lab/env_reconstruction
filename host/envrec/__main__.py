@@ -107,7 +107,8 @@ def analyse(args, bag: Path, model: Path):
     from . import scene
     LOG.info('== Scene: floor, walls and objects')
     try:
-        scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects)
+        scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects,
+                  not args.no_names)
     except Exception:
         for name in SCENE_FILES:
             (model / name).unlink(missing_ok=True)
@@ -172,6 +173,8 @@ def main(argv=None):
         sp.add_argument('--objects', help='what to look for instead of the usual furniture, '
                                           'e.g. "chair,fire extinguisher,robot"')
         sp.add_argument('--no-objects', action='store_true', help='only floor and walls')
+        sp.add_argument('--no-names', action='store_true',
+                        help="keep the detector's words, without the vision language model")
     up = sub.add_parser('upload', help='upload a built model again')
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)

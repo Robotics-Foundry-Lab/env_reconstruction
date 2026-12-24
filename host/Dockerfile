@@ -26,9 +26,12 @@ RUN printf '%s\n' 'from types import SimpleNamespace as _N' \
       > "$(python -c 'import site; print(site.getsitepackages()[0])')/open3d.py" \
  && python -c "import nvblox_torch.mapper, cv2, scipy, rosbags"
 
-# Object detector and segmenter (Grounding DINO, SAM 2); the models are downloaded on the first run
-RUN pip install --no-cache-dir "transformers==4.57.6" pillow "numpy==1.26.4" \
- && python -c "import torchvision; from transformers import Sam2Model, GroundingDinoForObjectDetection"
+# Object detector, segmenter and the model that names the objects (LLMDet, SAM 2.1, Qwen3-VL in 4 bit);
+# the models are downloaded on the first run
+RUN pip install --no-cache-dir "transformers==4.57.6" "bitsandbytes==0.51.0" "accelerate==1.16.0" \
+      pillow "numpy==1.26.4" \
+ && python -c "import torchvision, bitsandbytes; from transformers import Sam2Model, \
+MMGroundingDinoForObjectDetection, Qwen3VLForConditionalGeneration"
 
 WORKDIR /work
 COPY envrec /app/envrec

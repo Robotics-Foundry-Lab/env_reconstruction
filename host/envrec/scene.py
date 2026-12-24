@@ -3,8 +3,9 @@
   1. objects.py finds objects in the photos and gives a mask for each
   2. each mask is lifted onto the dots that this photo really sees; masks of the same thing in
      several photos are merged into one object, and the photos vote on every dot
-  3. floor, walls and ceiling are fitted as planes to what is not furniture
-  4. each object gets an upright box, turned to fit
+  3. names.py looks at the best photos of each object and names it; pieces of one thing are joined
+  4. floor, walls and ceiling are fitted as planes to what is not furniture
+  5. each object gets an upright box, turned to fit
 
 Works on a finished cloud.ply and needs no NVBLOX. Results, uploaded next to the cloud:
   scene.json   planes, objects (label, box, size), facts for the web UI
@@ -44,6 +45,12 @@ ALIKE = [{'chair', 'office chair', 'armchair', 'stool'}, {'table', 'desk'}, {'so
          {'cabinet', 'wardrobe', 'shelf', 'refrigerator', 'chest of drawers'},
          {'box', 'trash bin', 'suitcase', 'basket'}, {'tv', 'monitor', 'laptop'},
          {'clothes', 'backpack', 'bag', 'pillow', 'blanket'}, {'window', 'mirror', 'picture'}]
+
+
+# Large things with one name that touch each other are pieces of one: a rug behind table legs, the seat
+# and the foot of an office chair. Not so pictures, boxes or toys, they often stand side by side
+ONE_PIECE = {'bed', 'pet bed', 'sofa', 'rug', 'desk', 'wardrobe', 'office chair', 'radiator', 'curtain',
+             'person'}
 
 
 def read_cloud(path: Path) -> Tuple[np.ndarray, np.ndarray]:
@@ -158,13 +165,15 @@ class Thing:
         self.words: Dict[str, float] = {}
         self.photos: List[int] = []
         self.scores: List[float] = []
+        self.masks: List[Tuple[int, np.ndarray]] = []   # (photo, packed mask)
 
-    def add(self, dots, photo, word, score):
+    def add(self, dots, photo, word, score, mask):
         self.inside[dots] += score
         self.words[word] = self.words.get(word, 0) + score
         if photo not in self.photos:
             self.photos.append(photo)
         self.scores.append(score)
+        self.masks.append((photo, np.packbits(mask)))
 
     def merge(self, other):
         self.inside += other.inside
@@ -172,6 +181,22 @@ class Thing:
             self.words[word] = self.words.get(word, 0) + score
         self.photos = sorted(set(self.photos) | set(other.photos))
         self.scores += other.scores
+        self.masks += other.masks
+
+    def best_views(self, photos: List[Dict], size, count: int = 3) -> List[Tuple[int, np.ndarray]]:
+        """The photos that show it best: large, sharp and not cut off by the picture's edge."""
+        w, h = size
+        clear = np.median([f['sharpness'] for f in photos])
+        best: Dict[int, Tuple[float, np.ndarray]] = {}
+        for k, packed in self.masks:
+            m = np.unpackbits(packed, count=w * h).reshape(h, w).astype(bool)
+            cut = m[0].mean() + m[-1].mean() + m[:, 0].mean() + m[:, -1].mean()
+            value = (np.sqrt(min(m.mean(), 0.15)) * min(1.0, photos[k]['sharpness'] / clear)
+                     / (1 + 2 * cut))
+            if k not in best or value > best[k][0]:
+                best[k] = (value, m)
+        order = sorted(best, key=lambda k: -best[k][0])[:count]
+        return [(k, best[k][1]) for k in order]
 
     @property
     def word(self) -> str:
@@ -217,7 +242,7 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
             if best is None:
                 best = Thing(n)
                 things.append(best)
-            best.add(dots, k, d['label'], d['score'])
+            best.add(dots, k, d['label'], d['score'], d['mask'])
     # what looked like two things from different sides may have grown together
     merged = True
     while merged:
@@ -236,6 +261,51 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
         t.share = np.where(looks > 0, t.inside / np.maximum(looks, 1e-6), 0)
         t.dots = (t.share > (0.6 if t.word in WHOLE_BOX else 0.4)) & (t.inside > 0)
     return things
+
+
+def touching(p: np.ndarray, a: np.ndarray, b: np.ndarray, reach: float) -> bool:
+    if not a.any() or not b.any():
+        return False
+    return bool(cKDTree(p[a]).query(p[b], distance_upper_bound=reach)[0].min() < reach)
+
+
+def give_names(p: np.ndarray, things: List[Thing], photos: List[Dict], size, voxel: float,
+               name: Callable) -> List[Thing]:
+    """Name each thing from its best photos; join pieces of one thing, drop what is nothing.
+    name: [(photo, mask)], the detector's words -> (name, only a piece?, how sure), see names.py."""
+    named: List[Thing] = []
+    loose: List[Thing] = []
+    last = time.time()
+    things = [t for t in things if len(t.photos) >= 2 and np.count_nonzero(t.dots) >= 25]
+    for n, t in enumerate(things):
+        if time.time() - last > 10:
+            last = time.time()
+            LOG.info('  names: object %d of %d', n + 1, len(things))
+        guess = sorted(t.words, key=t.words.get, reverse=True)[:3]
+        word, piece, sure = name([(photos[k], m) for k, m in t.best_views(photos, size)], guess)
+        LOG.debug('%s -> %s%s %.2f', guess, 'part of ' if piece else '', word or 'nothing', sure)
+        known = any(word == g or alike(word, g) for g in guess)
+        # few photos, an unsure detector and an unsure name together are no object
+        if not word or sure < (0.25 if known else 0.5) \
+                or sure * np.mean(t.scores) * len(t.photos) < 0.8:
+            continue
+        t.words = {word: sum(t.words.values())}
+        (loose if piece else named).append(t)
+    order = sorted(named, key=lambda t: -np.count_nonzero(t.dots))
+    out: List[Thing] = []
+    for t in order + loose:
+        for whole in out:
+            if whole.word == t.word and (
+                    overlap(whole.dots, t.dots)[0] > 0.25 or (t.word in ONE_PIECE or t in loose)
+                    and touching(p, whole.dots, t.dots, 4 * voxel)):
+                dots = whole.dots | t.dots
+                whole.merge(t)
+                whole.dots = dots
+                break
+        else:
+            if t not in loose:          # a piece of something that was not found itself says little
+                out.append(t)
+    return out
 
 
 def same_wall(ends: np.ndarray, wall: Dict) -> bool:
@@ -367,8 +437,9 @@ def first_seen(p: np.ndarray, poses: np.ndarray, stamps: np.ndarray, photo_stamp
 def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.ndarray,
             stamps: np.ndarray, depth_K: np.ndarray, depth_size, voxel: float, max_depth: float,
             find: Optional[Callable[[Dict], List[Dict]]] = None,
-            max_photos: int = 200) -> Tuple[Dict, np.ndarray, np.ndarray]:
-    """find: gives the detections {'label', 'score', 'mask' [h,w]} in a photo, see objects.py."""
+            max_photos: int = 200, name: Optional[Callable] = None) -> Tuple[Dict, np.ndarray, np.ndarray]:
+    """find: gives the detections {'label', 'score', 'mask' [h,w]} in a photo, see objects.py.
+    name: names a thing from its photos, see give_names(); without it the detector's words stay."""
     n = normals(p, poses[:, :3, 3])
 
     # Floor: the lowest large level surface. The map frame starts on the floor, so close to 0
@@ -389,6 +460,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
         room = is_floor | (n[:, 2] < -0.35) & (p[:, 2] > floor_z + 1.2)
         room |= near_wall(p, fit_walls(p, n, ~is_floor, floor_z, voxel), NEAR_WALL)
         things = gather(p, use, K, size, voxel, find, room)
+        if name:
+            things = give_names(p, things, use, size, voxel, name)
     # Furniture fronts are upright planes too: walls are fitted without the identified furniture
     furniture = np.zeros(len(p), bool)
     for t in things:
@@ -466,7 +539,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
     return scene, segment, np.round(seen * 65535).astype(np.uint16)
 
 
-def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool = True):
+def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool = True,
+        names: bool = True):
     """Analyse the finished model in this folder; adds scene.json and points.bin to it."""
     t0 = time.time()
     meta = json.loads((model / 'meta.json').read_text())
@@ -477,7 +551,7 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     if len(photos) != len(meta['path']):
         LOG.warning('The model was built from %d photos, the recording gives %d: is it the same?',
                     len(meta['path']), len(photos))
-    find = None
+    find = name = None
     if objects:
         try:
             from .objects import Finder, groups
@@ -488,11 +562,23 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
         except (ImportError, OSError) as err:   # no internet on the first run, or an old image
             LOG.warning('No objects, only floor and walls. The object detector did not load '
                         '(internet needed once; after an update run ./envrec.sh setup): %s', err)
+    if find and names and not words:            # words that were asked for stay as they are
+        namer = None
+
+        def name(views, guess):
+            nonlocal namer, finder
+            if namer is None:
+                import torch
+                from .names import Namer
+                finder = None                   # both together are too much for 8 GB
+                torch.cuda.empty_cache()
+                namer = Namer()
+            return namer([(rec.decode_photo(f['jpeg']), m) for f, m in views], guess)
     info = rec.depth_info
     scene, segment, seen = analyse(
         p, photos, rec.K, rec.size, poses, np.array([n['stamp'] for n in nodes]),
         np.array(info.k, float).reshape(3, 3), (info.width, info.height), meta['voxel'],
-        meta.get('max_depth', 4.0), find)
+        meta.get('max_depth', 4.0), find, name=name)
     write_scene(model, scene, segment, seen)
     LOG.info('Scene analysis: %.1f min', (time.time() - t0) / 60)
 

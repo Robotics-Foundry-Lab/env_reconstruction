@@ -1,7 +1,7 @@
-"""Finds objects in the photos: Grounding DINO looks for the words, SAM 2 cuts each find out.
+"""Finds objects in the photos: LLMDet looks for the words, SAM 2.1 cuts each find out.
 
-Both models (Apache 2.0) come from Hugging Face on the first run, about 1.1 GB, and stay in
-work/.cache. They run on the GPU if there is one, and nothing leaves the PC.
+Both models (Apache 2.0) come from Hugging Face on the first run, about 2.3 GB, and stay in
+work/.cache. They run on the GPU, need about 5 GB of its memory, and nothing leaves the PC.
 """
 
 import logging
@@ -10,14 +10,18 @@ from typing import Dict, Iterable, List
 import numpy as np
 
 LOG = logging.getLogger('envrec.objects')
-DETECTOR = 'IDEA-Research/grounding-dino-base'
-SEGMENTER = 'facebook/sam2.1-hiera-small'
-# Asked in groups: with too many words at once the detector mixes them up
+DETECTOR = 'iSEE-Laboratory/llmdet_large'   # Grounding DINO's successor, Swin-L
+SEGMENTER = 'facebook/sam2.1-hiera-large'
+# Asked in groups: with too many words at once the detector mixes them up. The words only have to
+# find the things, names.py names them
 WORDS = [
-    ['bed', 'table', 'desk', 'chair', 'office chair', 'sofa', 'stool', 'wardrobe'],
-    ['cabinet', 'shelf', 'door', 'window', 'curtain', 'mirror', 'radiator', 'picture'],
-    ['plant', 'lamp', 'stuffed toy', 'box', 'person', 'backpack', 'clothes', 'trash bin'],
-    ['tv', 'monitor', 'laptop', 'refrigerator', 'oven', 'sink', 'toilet', 'washing machine'],
+    ['bed', 'pet bed', 'table', 'desk', 'bench', 'footstool', 'nightstand', 'sofa'],
+    ['chair', 'office chair', 'armchair', 'stool', 'person', 'stuffed toy', 'lamp', 'plant'],
+    ['wardrobe', 'cabinet', 'sideboard', 'chest of drawers', 'shelf', 'door', 'refrigerator',
+     'radiator'],
+    ['window', 'curtain', 'mirror', 'picture', 'rug', 'tv', 'monitor', 'laptop'],
+    ['cardboard box', 'storage box', 'backpack', 'clothes', 'bag', 'trash bin', 'basket', 'suitcase'],
+    ['oven', 'sink', 'toilet', 'bathtub', 'washing machine', 'printer', 'speaker', 'bicycle'],
 ]
 
 
@@ -41,11 +45,41 @@ def outline(mask: np.ndarray) -> List[int]:
     return [x[0], y[0], x[-1] + 1, y[-1] + 1] if len(x) else [0, 0, 0, 0]
 
 
+def lean_attention(self, value, _shapes, shapes, _start, places, weights, _step):
+    """MultiScaleDeformableAttention of the detector, but one image scale after the other. The same
+    result; the original keeps all of them in memory at once, too much for 8 GB."""
+    from torch.nn.functional import grid_sample
+    b, _, heads, dim = value.shape
+    n = places.shape[1]
+    out, parts = 0, value.split([h * w for h, w in shapes], dim=1)
+    for k, (h, w) in enumerate(shapes):
+        v = parts[k].flatten(2).transpose(1, 2).reshape(b * heads, dim, h, w)
+        grid = (2 * places[:, :, :, k] - 1).transpose(1, 2).flatten(0, 1)
+        v = grid_sample(v, grid, mode='bilinear', padding_mode='zeros', align_corners=False)
+        out = out + (v * weights[:, :, :, k].transpose(1, 2).reshape(b * heads, 1, n, -1)).sum(-1)
+    return out.view(b, heads * dim, n).transpose(1, 2).contiguous()
+
+
+def remember_last(module):
+    """Compute the picture's features once, not again for each group of words."""
+    forward, last = module.forward, {}
+
+    def once(pixels, *args, **kwargs):
+        if last.get('pixels') is None or last['pixels'].shape != pixels.shape \
+                or not bool((last['pixels'] == pixels).all()):
+            last.clear()                        # free the old one first
+            last.update(result=forward(pixels, *args, **kwargs), pixels=pixels)
+        return [list(part) for part in last['result']]  # the detector appends to these lists
+    module.forward = once
+
+
 class Finder:
     def __init__(self, words: List[List[str]] = None, min_score: float = 0.3):
         import torch
         from transformers import (AutoModelForZeroShotObjectDetection, AutoProcessor, Sam2Model,
                                   Sam2Processor)
+        from transformers.models.mm_grounding_dino import modeling_mm_grounding_dino as dino
+        dino.MultiScaleDeformableAttention.forward = lean_attention
         self.torch = torch
         self.device = 'cuda' if torch.cuda.is_available() else 'cpu'
         self.words = words or WORDS
@@ -54,6 +88,7 @@ class Finder:
         self.det_in = AutoProcessor.from_pretrained(DETECTOR)
         self.det = AutoModelForZeroShotObjectDetection.from_pretrained(DETECTOR)
         self.det = self.det.to(self.device).eval()
+        remember_last(self.det.model.backbone)
         self.seg_in = Sam2Processor.from_pretrained(SEGMENTER)
         self.seg = Sam2Model.from_pretrained(SEGMENTER).to(self.device).eval()
 
@@ -63,7 +98,8 @@ class Finder:
         for words in self.words:
             data = self.det_in(images=image, text='. '.join(words) + '.', return_tensors='pt')
             data = data.to(self.device)
-            out = self.det(**data)
+            with self.torch.autocast(self.device, self.torch.bfloat16):
+                out = self.det(**data)
             res = self.det_in.post_process_grounded_object_detection(
                 out, data.input_ids, threshold=self.min_score, text_threshold=0.25,
                 target_sizes=[(h, w)])[0]

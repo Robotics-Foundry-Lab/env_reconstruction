@@ -121,13 +121,16 @@ model built earlier, or to look for other things, run it alone; the dots are not
 | Option of `build` and `analyse` | |
 |---|---|
 | `--objects "chair,printer"` | English words to look for instead of the usual furniture (`WORDS` in `host/envrec/objects.py`) |
-| `--no-objects` | only floor, walls and ceiling; needs no detector |
+| `--no-names` | keep the detector's words, without the vision language model |
+| `--no-objects` | only floor, walls and ceiling; needs no models |
 | `--no-scene` (`build` only) | no analysis at all |
 
 It adds two files to the model: `scene.json` (floor, walls, objects with their boxes) and
 `points.bin` (for each dot, the part it belongs to and when the camera first saw it).
 
-The first run downloads the two detector models from Hugging Face into `work/.cache` (about 1.1 GB).
+The first run downloads three models from Hugging Face into `work/.cache` (about 11 GB). They run one
+after the other and need up to 6 GB of free GPU memory; the analysis takes about 6 s per photo, 6 min
+for a room. With `--objects` the detector's words stay as they are.
 After that no internet is needed, and the photos never leave the PC. **If your pipeline is older than
 this feature**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
 needs new packages.
@@ -368,10 +371,10 @@ are left out.
 ```mermaid
 flowchart TB
     cloud[("cloud.ply")] --> room["1. Floor, walls, ceiling<br/>from the shape"]
-    photos["sharp photos"] --> dino["2. Grounding DINO:<br/>which words, where"] --> sam["SAM 2.1:<br/>exact outline"]
+    photos["sharp photos"] --> dino["2. LLMDet:<br/>which words, where"] --> sam["SAM 2.1:<br/>exact outline"]
     sam --> lift["3. Outline onto the dots<br/>this photo sees"]
     cloud --> lift
-    lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> box["5. Upright 3D box"]
+    lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> name["5. Qwen3-VL looks<br/>and names it"] --> box["6. Upright 3D box"]
     room --> box
     box --> out[("scene.json, points.bin")]
 ```
@@ -380,15 +383,19 @@ flowchart TB
    height the robot drives on. The ceiling is larger pieces with dots facing down, high above the floor. Walls are upright planes, found by trying many random ones and keeping those with the
    most dots (RANSAC). A wall must be large enough and mostly filled. Slanted ones count only if they
    are nearly complete, because walls usually stand square to each other.
-2. **Objects in the photos.** [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base)
-   gets a list of words and marks where it sees them. [SAM 2.1](https://huggingface.co/facebook/sam2.1-hiera-small)
+2. **Objects in the photos.** [LLMDet](https://huggingface.co/iSEE-Laboratory/llmdet_large)
+   gets a list of words and marks where it sees them. [SAM 2.1](https://huggingface.co/facebook/sam2.1-hiera-large)
    draws the exact outline in each frame. Blurred photos are left out.
 3. **From the photo to 3D.** Every dot that the photo sees and that lies inside the outline belongs to
    the object. Dots far behind it, seen past its edge, are removed.
 4. **The same object in many photos** has mostly the same dots. Such finds are joined, also when the names are
    only similar (chair, stool). A dot belongs to the object if enough of the photos that see it
    agree, and the name with the best total score wins. One photo alone is not enough for an object.
-5. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
+5. **The name.** The detector takes the closest word of its list even if none fits. So
+   [Qwen3-VL 4B](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct), a language model that sees pictures,
+   gets the best photos of each object with a red line around it and says what it is. Pieces of one
+   thing are joined, and what is nothing, or seen too rarely and unsurely, is dropped.
+6. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
 
 ### An example
@@ -411,6 +418,7 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
 | `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
 | `objects.py` | `Finder`: the detector and the segmenter, `WORDS` it looks for |
+| `names.py` | `Namer`: the question to the vision language model, `SAME` for words that mean the same |
 | `export.py`, `robot.py` | write `cloud.ply`, download and upload |
 
 ## Files
@@ -422,7 +430,7 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, export, robot)
+                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, names, export, robot)
 docs/                   figures of this README and the script that draws them
 ```
 
