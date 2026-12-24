@@ -1,19 +1,15 @@
 // What the PC's scene analysis (env_reconstruction/host/envrec/scene.py) adds to a model:
-// identified objects in 3D boxes with labels, a cutting box, the robot during the build-up, and
-// a floor plan. Everything is in the map frame like the points.
+// identified objects in 3D boxes with labels, a cutting box, the robot during the build-up.
+// Everything is in the map frame like the points.
 
 import * as THREE from 'three';
-import { FIRST_OBJECT, PARTS, segmentColor } from './points.js';
+import { segmentColor } from './points.js';
 
 const HANDLE_COLOR = 0xffffff;
 const CUT_COLOR = 0x4d8bf5;
 const MIN_CUT = 0.2; // m, smallest side of the cutting box
 
 export const css = (rgb, alpha = 1) => `rgba(${rgb.join(', ')}, ${alpha})`;
-
-function metres(m) {
-  return m < 1 ? `${Math.round(m * 100)} cm` : `${m.toFixed(2)} m`;
-}
 
 // Width x depth x height, the longer side first
 export function sizeText(size) {
@@ -333,162 +329,4 @@ export function robotMarker() {
     group.rotation.set(0, 0, yaw);
   };
   return group;
-}
-
-// ------------------------------------------------------------------------------ floor plan
-
-// Draws the model from above as a plan: floor in its colours, walls with their lengths, objects
-// with names and sizes, a scale. Returns the canvas.
-export function floorPlan({ name, cloud, scene, path }) {
-  const yaw = scene?.yaw || 0;
-  const [cos, sin] = [Math.cos(yaw), Math.sin(yaw)];
-  const turn = (x, y) => [x * cos + y * sin, y * cos - x * sin]; // walls run straight on the paper
-  const p = cloud.positions;
-  const floorZ = scene?.floor?.z || 0;
-  const xs = [];
-  const ys = [];
-  const step = Math.max(1, Math.floor(cloud.count / 40000));
-  for (let i = 0; i < cloud.count; i += step) {
-    if (p[3 * i + 2] - floorZ > 1.8) continue;
-    const [x, y] = turn(p[3 * i], p[3 * i + 1]);
-    xs.push(x);
-    ys.push(y);
-  }
-  if (!xs.length) return null;
-  xs.sort((a, b) => a - b);
-  ys.sort((a, b) => a - b);
-  const range = (v) => [v[Math.floor(v.length * 0.003)] - 0.3, v[Math.ceil(v.length * 0.997) - 1] + 0.3];
-  const [[x0, x1], [y0, y1]] = [range(xs), range(ys)];
-  const px = Math.min(2000 / (x1 - x0), 1500 / (y1 - y0), 340); // pixels per metre
-  // texts for reading the whole plan on a screen, where it is about 750 pixels high
-  const k = Math.max(1.2, ((y1 - y0) * px + 200) / 850);
-  const [left, top, bottom] = [40, 80 * k, 70 * k];
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.max(760 * k, Math.round((x1 - x0) * px) + 2 * left);
-  canvas.height = Math.round((y1 - y0) * px) + top + bottom;
-  const offset = (canvas.width - (x1 - x0) * px) / 2;
-  const at = (x, y) => {
-    const [a, b] = turn(x, y);
-    return [offset + (a - x0) * px, top + (y1 - b) * px];
-  };
-  const g = canvas.getContext('2d');
-  g.fillStyle = '#fff';
-  g.fillRect(0, 0, canvas.width, canvas.height);
-  // the dots: floor pale in its colours, everything standing on it as grey
-  const dot = Math.max(1.5, 0.024 * px);
-  for (const standing of [false, true]) {
-    for (let i = 0; i < cloud.count; i++) {
-      const z = p[3 * i + 2] - floorZ;
-      const segment = cloud.segments ? cloud.segments[i] : z < 0.05 ? PARTS.floor : PARTS.other;
-      if (segment === PARTS.ceiling || z > 1.8 || (segment !== PARTS.floor) !== standing) continue;
-      const [x, y] = at(p[3 * i], p[3 * i + 1]);
-      if (standing) {
-        g.fillStyle = segment >= FIRST_OBJECT ? css(segmentColor(segment), 0.35) : 'rgba(70, 78, 90, 0.18)';
-      } else {
-        const c = [0, 1, 2].map((k) => Math.round(150 + 0.41 * cloud.colors[3 * i + k]));
-        g.fillStyle = css(c);
-      }
-      g.fillRect(x - dot / 2, y - dot / 2, dot, dot);
-    }
-  }
-  g.lineCap = 'round';
-  g.textAlign = 'center';
-  g.textBaseline = 'middle';
-  const font = (size, weight = 500) => { g.font = `${weight} ${Math.round(size * k)}px Inter, system-ui, sans-serif`; };
-  const text = (value, x, y, color = '#1b1f24') => { // readable on anything
-    g.lineWidth = 4 * k;
-    g.lineJoin = 'round';
-    g.strokeStyle = 'rgba(255, 255, 255, .9)';
-    g.strokeText(value, x, y);
-    g.fillStyle = color;
-    g.fillText(value, x, y);
-  };
-  if (path?.length > 1) {
-    g.strokeStyle = 'rgba(37, 99, 235, .55)';
-    g.lineWidth = 2;
-    g.setLineDash([6, 6]);
-    g.beginPath();
-    for (const { pos } of path) g.lineTo(...at(pos.x, pos.y));
-    g.stroke();
-    g.setLineDash([]);
-  }
-  for (const wall of scene?.walls || []) {
-    const [a, b] = [at(...wall.from), at(...wall.to)];
-    g.strokeStyle = '#1b1f24';
-    g.lineWidth = Math.max(4, 0.06 * px);
-    g.beginPath();
-    g.moveTo(...a);
-    g.lineTo(...b);
-    g.stroke();
-  }
-  for (const object of scene?.objects || []) {
-    const [w, d] = object.size;
-    const [c, s] = [Math.cos(object.yaw), Math.sin(object.yaw)];
-    const corners = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) => at(
-      object.center[0] + i * w / 2 * c - j * d / 2 * s, object.center[1] + i * w / 2 * s + j * d / 2 * c));
-    const rgb = segmentColor(object.segment).map((v) => Math.round(v * 0.7));
-    g.beginPath();
-    corners.forEach((corner) => g.lineTo(...corner));
-    g.closePath();
-    g.fillStyle = css(rgb, 0.12);
-    g.fill();
-    g.strokeStyle = css(rgb);
-    g.lineWidth = 2;
-    g.stroke();
-  }
-  // texts last, the big things first; one that would cover another is left out
-  const taken = [];
-  const place = (lines, x, y) => {
-    const w = Math.max(...lines.map(([value, size, weight]) => { font(size, weight); return g.measureText(value).width; })) + 6;
-    const h = lines.length * 17 * k;
-    if (taken.some((t) => Math.abs(t.x - x) < (t.w + w) / 2 && Math.abs(t.y - y) < (t.h + h) / 2)) return;
-    taken.push({ x, y, w, h });
-    lines.forEach(([value, size, weight, color], row) => {
-      font(size, weight);
-      text(value, x, y + (row - (lines.length - 1) / 2) * 17 * k, color);
-    });
-  };
-  for (const object of [...(scene?.objects || [])].sort((a, b) => b.size[0] * b.size[1] - a.size[0] * a.size[1])) {
-    const [a, b] = [Math.max(...object.size.slice(0, 2)), Math.min(...object.size.slice(0, 2))];
-    const lines = [[object.name, 14, 650, '#1b1f24']];
-    if (a > 0.5) lines.push([`${a.toFixed(2)} × ${b.toFixed(2)} m`, 12, 500, '#4b5563']);
-    place(lines, ...at(object.center[0], object.center[1]));
-  }
-  for (const wall of scene?.walls || []) {
-    const [a, b] = [at(...wall.from), at(...wall.to)];
-    const length = Math.hypot(wall.to[0] - wall.from[0], wall.to[1] - wall.from[1]);
-    if (length < 0.6) continue;
-    // beside the wall, on the side away from the middle of the plan
-    const [mx, my] = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
-    let [nx, ny] = [-(b[1] - a[1]), b[0] - a[0]];
-    const long = Math.hypot(nx, ny) || 1;
-    if (nx * (mx - canvas.width / 2) + ny * (my - canvas.height / 2) < 0) [nx, ny] = [-nx, -ny];
-    place([[metres(length), 13, 600, '#1d4ed8']], mx + nx / long * 26 * k, my + ny / long * 16 * k);
-  }
-  g.textAlign = 'left';
-  g.fillStyle = '#1b1f24';
-  font(22, 700);
-  g.fillText(name, left, 32 * k);
-  font(13);
-  g.fillStyle = '#4b5563';
-  const facts = [`${(x1 - x0 - 0.6).toFixed(1)} × ${(y1 - y0 - 0.6).toFixed(1)} m`];
-  if (scene?.floor?.area) facts.push(`${scene.floor.area.toFixed(1)} m² of floor scanned`);
-  if (scene?.ceiling) facts.push(`ceiling at ${(scene.ceiling.z - floorZ).toFixed(2)} m`);
-  if (scene?.objects?.length) facts.push(`${scene.objects.length} objects`);
-  g.fillText(facts.join('  ·  '), left, 58 * k);
-  // scale: 1 m in black and white
-  const y = canvas.height - 34 * k;
-  for (let part = 0; part < 4; part++) {
-    g.fillStyle = part % 2 ? '#fff' : '#1b1f24';
-    g.fillRect(left + part * px / 4, y, px / 4, 8);
-  }
-  g.strokeStyle = '#1b1f24';
-  g.lineWidth = 1;
-  g.strokeRect(left, y, px, 8);
-  g.fillStyle = '#1b1f24';
-  g.fillText('1 m', left + px + 10, y + 4);
-  g.textAlign = 'right';
-  g.fillStyle = '#6b7280';
-  g.fillText('Parts the robot did not see are missing', canvas.width - left, y + 4);
-  return canvas;
 }

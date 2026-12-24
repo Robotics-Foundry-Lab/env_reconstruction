@@ -5,7 +5,7 @@ the scan with 2 cm instead of 5 cm between the dots, colours from the photos, an
 in which every loop closure of the SLAM is applied. You view them in the feature manager's
 **3D Scans** tab, where you can orbit around a model, fly through it, replay the robot's path or
 watch the model build up as the robot saw it. The PC also finds the floor, the walls, the ceiling and
-objects such as tables and chairs, which the tab shows with 3D boxes and on a floor plan.
+objects such as tables and chairs, which the tab shows with 3D boxes.
 
 The work is split in two:
 
@@ -208,7 +208,11 @@ In the **3D Scans** tab:
 - **Photos of an object**: the selected object shows up to three photos it was found in (top left), from
   different directions if there are any, with the confidence of each and its angle to the first. Click one to see the whole photo with the outline.
 - **Cut box**: drag the six white dots to cut the model open from any side.
-- **Floor plan**: walls with their lengths, floor and objects from above, to look at (click to zoom) or save as PNG.
+- **Floor plan**: the outline of the rooms with few straight edges, wall lengths and the area, to look at
+  (click to zoom) or save as PNG. It comes from the slice of the dots between 1.0 and 1.5 m height and
+  needs no analysis. All walls are drawn at right angles; dashed edges are where no wall was seen. The
+  checkbox **Objects** adds the boxes and names of those in the room, lined up with the walls and moved
+  inside by up to 60 cm where the simplified walls would cut through them.
 - **Speed** is the speed of both Fly mode and the replay (0.05–5 m/s); the wheel changes it while
   flying or replaying.
 - **Screenshot** saves the view as PNG. **Hide** folds the controls into a small button.
@@ -470,7 +474,7 @@ docs/                   figures of this README and the script that draws them
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
 `feature_manager`: `feature_manager/reconstruction.py` and `web/scans/` (`points.js` draws the
-point clouds, `insight.js` the object boxes, the cut box and the floor plan). The folders it serves are
+point clouds, `insight.js` the object boxes and the cut box, `plan.js` the floor plan). The folders it serves are
 set under `reconstruction:` in `features.yml`.
 
 ## Limits
@@ -483,6 +487,7 @@ set under `reconstruction:` in `features.yml`.
   seen only from below.
 - Objects are guesses: some are missed, named wrongly or found twice, and a box holds only what the
   camera saw, so it is smaller than the real thing if its back was never seen. Beds and sofas get a rough box.
-- Wall lengths on the floor plan are those of the scanned part.
+- Wall lengths on the floor plan are those of the scanned part, in steps of 4 cm. Slanted or round walls
+  become steps, and at ragged ends of the scan (windows, dashed edges) the outline is only a guess.
 - A recording cut off by a power loss has no `metadata.yaml` and is listed as *not closed*. The
   pipeline cannot read it as it is; the data up to the last ~1.5 s is in the mcap file, though.
