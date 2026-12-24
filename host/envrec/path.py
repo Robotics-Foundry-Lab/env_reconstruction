@@ -8,7 +8,7 @@ odometry, which drifts but never jumps, in a pose graph: a path without jumps th
 
 import json
 import logging
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy import sparse
@@ -16,6 +16,7 @@ from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
 from .bagdata import Recording, open_bag
+from .geometry import invert
 
 LOG = logging.getLogger('envrec.path')
 SLAM_TOPIC = '/env_reconstruction/slam_trajectory'
@@ -136,3 +137,27 @@ def smooth_path(rec: Recording, nodes: List[Dict]) -> Optional[np.ndarray]:
         M[:3, :3] = Rotation.from_matrix(P[:, :3, :3]).mean([1 - a + 1e-9, a + 1e-9]).as_matrix()
         out.append(M)
     return np.array(out)
+
+
+def camera_path(rec: Recording) -> Tuple[List[Dict], np.ndarray, bool]:
+    """Depth images, the pose of each, and whether the loops are closed in these poses."""
+    nodes = rec.nodes()
+    if len(nodes) < 10:
+        raise RuntimeError('Almost no depth image has a pose in TF: was Navigation running?')
+    poses = smooth_path(rec, nodes)
+    if poses is not None:
+        return nodes, poses, True
+    LOG.warning('This recording has no SLAM trajectory (Lidar SLAM off, or an old recorder): '
+                'using the live path, which jumps when a loop closes')
+    return nodes, np.array([n['live'] for n in nodes]), False
+
+
+def posed_photos(rec: Recording, nodes: List[Dict], poses: np.ndarray) -> List[Dict]:
+    """The chosen photos with their pose T on the smooth path."""
+    stamps = np.array([n['stamp'] for n in nodes])
+    photos = rec.photos()
+    for f in photos:
+        i = int(np.abs(stamps - f['stamp']).argmin())
+        T = rec.tf.lookup('odom', rec.color_frame, f['stamp'])
+        f['T'] = None if T is None else poses[i] @ invert(nodes[i]['odom']) @ T
+    return [f for f in photos if f['T'] is not None]

@@ -27,7 +27,7 @@ import torch.nn.functional as F
 from .bagdata import Recording
 from .export import write_cloud
 from .geometry import invert
-from .path import smooth_path
+from .path import camera_path, posed_photos
 
 LOG = logging.getLogger('envrec.dots')
 
@@ -190,16 +190,7 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
           max_speed_deg: float = 45.0, max_photos: int = 500) -> Dict:
     t0 = time.time()
     rec = Recording(bag, max_photos=max_photos)
-    nodes = rec.nodes()
-    if len(nodes) < 10:
-        raise RuntimeError('Almost no depth image has a pose in TF: was Navigation running?')
-    poses = smooth_path(rec, nodes)
-    loops = poses is not None
-    if not loops:
-        LOG.warning('This recording has no SLAM trajectory (Lidar SLAM off, or an old recorder): '
-                    'using the live path, which jumps when a loop closes')
-        poses = np.array([n['live'] for n in nodes])
-    stamps = np.array([n['stamp'] for n in nodes])
+    nodes, poses, loops = camera_path(rec)
     use = [i for i, n in enumerate(nodes) if n['speed'] <= max_speed_deg]
     LOG.info('%d of %d depth images used (the others: robot turned faster than %.0f deg/s)',
              len(use), len(nodes), max_speed_deg)
@@ -219,12 +210,7 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     ok = drop_small(np.floor(p / voxel).astype(int), max(20, int(0.02 / voxel ** 2)))
     p, n, height = p[ok], n[ok], height[ok]
 
-    photos = rec.photos()
-    for f in photos:
-        i = int(np.abs(stamps - f['stamp']).argmin())
-        T = rec.tf.lookup('odom', rec.color_frame, f['stamp'])
-        f['T'] = None if T is None else poses[i] @ invert(nodes[i]['odom']) @ T
-    photos = [f for f in photos if f['T'] is not None]
+    photos = posed_photos(rec, nodes, poses)
     # looked up on the surface itself, or the floor would hide its own dots
     rgb, seen = colorize(rec, photos, mapper, p - height[:, None] * n, n)
     if not seen.any():

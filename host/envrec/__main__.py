@@ -3,12 +3,15 @@
   envrec list   --robot 192.168.1.50:8080
   envrec build  --robot 192.168.1.50:8080 --recording 0003_20261222-201500 [--name "Kitchen"]
   envrec build  --bag 0003/bag --name Kitchen --no-upload   (a bag copied to work/0003/bag)
+  envrec analyse --robot 192.168.1.50:8080 --recording 0003_20261222-201500   (floor, walls,
+                                                objects of a model that was built before)
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
 
 Work folder per recording:
   work/<recording>/bag/            the downloaded recording (not downloaded twice)
   work/<recording>/model_nvblox/   cloud.ply (the point cloud, also for the web UI),
-                                   trajectory.json (smooth path), preview.jpg, meta.json
+                                   trajectory.json (smooth path), preview.jpg, meta.json,
+                                   scene.json and points.bin (floor, walls, objects)
 """
 
 import argparse
@@ -23,6 +26,7 @@ import time
 
 LOG = logging.getLogger('envrec')
 MODEL = 'model_nvblox'
+SCENE_FILES = ('points.bin', 'scene.json')
 
 
 def model_name(rec_id: str) -> str:
@@ -83,14 +87,41 @@ def cmd_build(args):
         'images': len(result['cameras']),
         'depth_images': result['depth_images'],
         'voxel': args.voxel,
+        'max_depth': args.max_depth,
         'build_minutes': round(result['minutes'], 1),
         # camera positions and viewing directions in recording order, for "Fly camera path"
         'path': [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()]
                  for T in result['cameras']],
     }))
+    for name in SCENE_FILES:  # of an earlier build, they don't fit the new dots
+        (model / name).unlink(missing_ok=True)
+    if not args.no_scene:
+        torch.cuda.empty_cache()  # NVBLOX is done, the object detector needs the memory
+        analyse(args, bag, model)
     if not args.no_upload:
         upload(args, rec_id, model)
     LOG.info('Done in %.1f min: %s', (time.time() - t0) / 60, model)
+
+
+def analyse(args, bag: Path, model: Path):
+    from . import scene
+    LOG.info('== Scene: floor, walls and objects')
+    try:
+        scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects)
+    except Exception:
+        for name in SCENE_FILES:
+            (model / name).unlink(missing_ok=True)
+        if args.cmd == 'analyse':
+            raise
+        LOG.exception('The scene analysis failed. The model itself is fine')
+
+
+def cmd_analyse(args):
+    root = Path(args.work) / args.recording
+    if not (root / MODEL / 'cloud.ply').exists():
+        raise SystemExit(f'{root / MODEL} has no model: run build first')
+    analyse(args, Path(args.bag) if args.bag else root / 'bag', root / MODEL)
+    upload(args, args.recording, root / MODEL)
 
 
 def upload(args, rec_id: str, model: Path):
@@ -105,6 +136,7 @@ def upload(args, rec_id: str, model: Path):
     files = [meta.get('web_file', 'cloud.ply')]
     if (model / 'preview.jpg').exists():
         files.append('preview.jpg')
+    files += [f for f in SCENE_FILES if (model / f).exists()]
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
     LOG.info('Uploaded "%s": open the 3D Scans tab on the robot', meta['name'])
@@ -130,17 +162,27 @@ def main(argv=None):
     bp.add_argument('--max-depth', type=float, default=4.0,
                     help='ignore depth beyond this distance in m (default 4)')
     bp.add_argument('--no-upload', action='store_true')
+    bp.add_argument('--no-scene', action='store_true', help='only the dots, no floor, walls, objects')
+    an = sub.add_parser('analyse', help='find floor, walls and objects in a built model, upload')
+    an.add_argument('--robot', help='address of the robot; without it nothing is uploaded')
+    an.add_argument('--recording', required=True)
+    an.add_argument('--bag', help='bag folder, if it is not work/<recording>/bag')
+    an.add_argument('--name', help='new model name in the web UI')
+    for sp in (bp, an):
+        sp.add_argument('--objects', help='what to look for instead of the usual furniture, '
+                                          'e.g. "chair,fire extinguisher,robot"')
+        sp.add_argument('--no-objects', action='store_true', help='only floor and walls')
     up = sub.add_parser('upload', help='upload a built model again')
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)
     up.add_argument('--name')
-    for sp in (lp, bp, up):
+    for sp in (lp, bp, an, up):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         datefmt='%H:%M:%S', stream=sys.stdout)
-    {'list': cmd_list, 'build': cmd_build, 'upload': cmd_upload}[args.cmd](args)
+    {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload}[args.cmd](args)
 
 
 if __name__ == '__main__':

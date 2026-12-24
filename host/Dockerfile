@@ -11,7 +11,7 @@ RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 # nvblox_torch 0.0.10 needs torch <= 2.9.1 and numpy < 1.27. Installed without its dependencies:
 # they include Open3D and others (several GB), used only by its own viewer, see open3d.py below.
-RUN pip install --no-cache-dir torch==2.9.1 --index-url https://download.pytorch.org/whl/cu128 \
+RUN pip install --no-cache-dir torch==2.9.1 torchvision==0.24.1 --index-url https://download.pytorch.org/whl/cu128 \
  && pip install --no-cache-dir "numpy==1.26.4" scipy "opencv-python-headless<4.12" rosbags pyyaml \
       nvtx matplotlib einops transforms3d imageio \
  && W="nvblox_torch-0.0.10+cu12ubuntu24-py3-none-linux_x86_64.whl" \
@@ -26,8 +26,13 @@ RUN printf '%s\n' 'from types import SimpleNamespace as _N' \
       > "$(python -c 'import site; print(site.getsitepackages()[0])')/open3d.py" \
  && python -c "import nvblox_torch.mapper, cv2, scipy, rosbags"
 
+# Object detector and segmenter (Grounding DINO, SAM 2); the models are downloaded on the first run
+RUN pip install --no-cache-dir "transformers==4.57.6" pillow "numpy==1.26.4" \
+ && python -c "import torchvision; from transformers import Sam2Model, GroundingDinoForObjectDetection"
+
 WORKDIR /work
 COPY envrec /app/envrec
 # GLOG: only errors of NVBLOX, not its hundreds of status lines
-ENV PYTHONPATH=/app HOME=/tmp ENVREC_WORK=/work GLOG_minloglevel=2
+ENV PYTHONPATH=/app HOME=/tmp ENVREC_WORK=/work GLOG_minloglevel=2 HF_HOME=/work/.cache/huggingface \
+    HF_HUB_DISABLE_TELEMETRY=1 TOKENIZERS_PARALLELISM=false
 ENTRYPOINT ["python", "-m", "envrec"]

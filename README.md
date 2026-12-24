@@ -3,7 +3,9 @@
 3D point clouds of the robot's surroundings: the NVBLOX dots of the Navigation tab, rebuilt after
 the scan with 2 cm instead of 5 cm between the dots, colours from the photos, and on a smooth path
 in which every loop closure of the SLAM is applied. You view them in the feature manager's
-**3D Scans** tab, where you can orbit around a model, fly through it or replay the robot's path.
+**3D Scans** tab, where you can orbit around a model, fly through it, replay the robot's path or
+watch the model build up as the robot saw it. The PC also finds the floor, the walls, the ceiling and
+objects such as tables and chairs, which the tab shows with 3D boxes and on a floor plan.
 
 The work is split in two:
 
@@ -20,7 +22,7 @@ flowchart TB
     end
     subgraph pc["PC with GPU: envrec.sh build"]
         direction LR
-        path["correct<br/>the path"] --> fuse["fuse the<br/>depth images"] --> dots["surface voxels<br/>become dots"] --> col["colours from<br/>the photos"]
+        path["correct<br/>the path"] --> fuse["fuse the<br/>depth images"] --> dots["surface voxels<br/>become dots"] --> col["colours from<br/>the photos"] --> scene["find floor,<br/>walls, objects"]
     end
     subgraph robot2["Robot, afterwards"]
         direction LR
@@ -106,6 +108,30 @@ Options (`./envrec.sh build --help`):
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
 
+### Floor, walls and objects
+
+`build` ends with an analysis of the scan. If it fails, the model is uploaded without it. For a
+model built earlier, or to look for other things, run it alone; the dots are not built again:
+
+```bash
+./envrec.sh analyse --robot ROBOT:8080 --recording 0003_20261222-201500
+./envrec.sh analyse --robot ROBOT:8080 --recording 0003_20261222-201500 --objects "chair,printer,fire extinguisher"
+```
+
+| Option of `build` and `analyse` | |
+|---|---|
+| `--objects "chair,printer"` | English words to look for instead of the usual furniture (`WORDS` in `host/envrec/objects.py`) |
+| `--no-objects` | only floor, walls and ceiling; needs no detector |
+| `--no-scene` (`build` only) | no analysis at all |
+
+It adds two files to the model: `scene.json` (floor, walls, objects with their boxes) and
+`points.bin` (for each dot, the part it belongs to and when the camera first saw it).
+
+The first run downloads the two detector models from Hugging Face into `work/.cache` (about 1.1 GB).
+After that no internet is needed, and the photos never leave the PC. **If your pipeline is older than
+this feature**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
+needs new packages.
+
 ## 3. View it (browser)
 
 In the **3D Scans** tab:
@@ -140,6 +166,12 @@ In the **3D Scans** tab:
 - **Play path** replays the robot's recorded camera path; the timeline next to it moves along
   the path by hand, forwards and backwards, also while paused. Dragging the view or W A S D
   leaves the replay where it is.
+- **Build up** plays the scan again: the dots appear in the order in which the camera saw them, with the
+  robot at its place. You can turn and zoom meanwhile.
+- **Objects**: a click on a box's object, in the model or in the list, selects it, shows its size and
+  flies there. A second click in the list, or a click beside it, goes back to all of them.
+- **Cut box**: drag the six white dots to cut the model open from any side.
+- **Floor plan**: walls with their lengths, floor and objects from above, to look at (click to zoom) or save as PNG.
 - **Speed** is the speed of both Fly mode and the replay (0.05–5 m/s); the wheel changes it while
   flying or replaying.
 - **Screenshot** saves the view as PNG. **Hide** folds the controls into a small button.
@@ -148,16 +180,22 @@ Settings in the panel (remembered by the browser):
 
 | Setting | |
 |---|---|
-| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left) |
+| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Parts**: floor, walls, ceiling and each object in its own colour |
 | Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
 | Points shown | draws only a share of the points (evenly over the model), for phones and slow PCs |
 | Hide above / Hide below | hide everything above or below a height: look into rooms from above, lift furniture off the floor |
 
+| Show | hide the floor, the walls, the ceiling, the objects or the rest, e.g. to look into a room through its ceiling |
+| Show object boxes | the 3D boxes with their names |
+
+Build up, Parts, Show and the objects need the [analysis](#floor-walls-and-objects); models without
+it show everything else.
+
 **Download** in the list of models gives the `cloud.ply` for CloudCompare and similar tools.
 Models are in the robot's `map` frame (x forward, y left, z up, metres).
 
-The page needs WebGL 2 and loads the whole model, 15 bytes per point (about 4 MB per room at
+The page needs WebGL 2 and loads the whole model, 15 bytes per point, 19 with the analysis (about 5 MB per room at
 2 cm), over the robot's Wi-Fi.
 
 ## How it works
@@ -323,6 +361,36 @@ straight from the photos:
 Dots that no photo sees take the colour of the nearest coloured dot within 8 cm. Without one, they
 are left out.
 
+### Floor, walls and objects in the point cloud
+
+`scene.py` works on the finished `cloud.ply` and the photos:
+
+```mermaid
+flowchart TB
+    cloud[("cloud.ply")] --> room["1. Floor, walls, ceiling<br/>from the shape"]
+    photos["sharp photos"] --> dino["2. Grounding DINO:<br/>which words, where"] --> sam["SAM 2.1:<br/>exact outline"]
+    sam --> lift["3. Outline onto the dots<br/>this photo sees"]
+    cloud --> lift
+    lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> box["5. Upright 3D box"]
+    room --> box
+    box --> out[("scene.json, points.bin")]
+```
+
+1. **The room.** The floor is the height where most upward-facing dots lie, close to the
+   height the robot drives on. The ceiling is larger pieces with dots facing down, high above the floor. Walls are upright planes, found by trying many random ones and keeping those with the
+   most dots (RANSAC). A wall must be large enough and mostly filled. Slanted ones count only if they
+   are nearly complete, because walls usually stand square to each other.
+2. **Objects in the photos.** [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base)
+   gets a list of words and marks where it sees them. [SAM 2.1](https://huggingface.co/facebook/sam2.1-hiera-small)
+   draws the exact outline in each frame. Blurred photos are left out.
+3. **From the photo to 3D.** Every dot that the photo sees and that lies inside the outline belongs to
+   the object. Dots far behind it, seen past its edge, are removed.
+4. **The same object in many photos** has mostly the same dots. Such finds are joined, also when the names are
+   only similar (chair, stool). A dot belongs to the object if enough of the photos that see it
+   agree, and the name with the best total score wins. One photo alone is not enough for an object.
+5. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
+   outermost 1 % of the dots are ignored.
+
 ### An example
 
 Recording 0004, a room driven through in 68 s (6 m of path):
@@ -341,6 +409,8 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `bagdata.py`, `geometry.py` | read the bag, look up TF poses, choose the photos |
 | `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
+| `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
+| `objects.py` | `Finder`: the detector and the segmenter, `WORDS` it looks for |
 | `export.py`, `robot.py` | write `cloud.ply`, download and upload |
 
 ## Files
@@ -352,13 +422,13 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, dots, export, robot)
+                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, export, robot)
 docs/                   figures of this README and the script that draws them
 ```
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
 `feature_manager`: `feature_manager/reconstruction.py` and `web/scans/` (`points.js` draws the
-point clouds). The folders it serves are
+point clouds, `insight.js` the object boxes, the cut box and the floor plan). The folders it serves are
 set under `reconstruction:` in `features.yml`.
 
 ## Limits
@@ -369,5 +439,8 @@ set under `reconstruction:` in `features.yml`.
   black surfaces, anything beyond 4 m. Edges seen only briefly from far away look frayed.
 - The camera sits 12 cm above the floor, pitched 15° up. Table tops and anything high up were
   seen only from below.
+- Objects are guesses: some are missed, named wrongly or found twice, and a box holds only what the
+  camera saw, so it is smaller than the real thing if its back was never seen. Beds and sofas get a rough box.
+- Wall lengths on the floor plan are those of the scanned part.
 - A recording cut off by a power loss has no `metadata.yaml` and is listed as *not closed*. The
   pipeline cannot read it as it is; the data up to the last ~1.5 s is in the mcap file, though.
