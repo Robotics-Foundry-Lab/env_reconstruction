@@ -45,7 +45,8 @@ how the point cloud is made.
 3. Drive slowly (0.2–0.3 m/s, turn slowly) through the area. The color camera has a rolling
    shutter, so fast turns smear the images. Look at things from several sides and close loops:
    come back to where you started. Driving the same route twice in opposite directions helps a lot.
-4. Stop Environment Recording. The recording appears in the 3D Scans tab.
+4. Stop Environment Recording. The PC's page (`./envrec.sh gui`, section 2) and
+   `./envrec.sh list` show it.
 
 What is recorded, only what the PC pipeline needs (about 8 MB/s, so 0.5 GB per minute):
 
@@ -64,7 +65,12 @@ The container log (Shell or log tail on the feature card) shows every 10 s the i
 resolution, the bag size and the free disk space. It warns when no images arrive or the color is
 only 640x480. Below `MIN_FREE_GB` (10 GB) free on the disk, the recording stops itself.
 
-Delete recordings you no longer need in the 3D Scans tab. Models built from them stay.
+Delete recordings you no longer need, they fill the robot's disk. Models built from them stay. The PC's
+page cannot do that yet:
+
+```bash
+curl -X DELETE http://ROBOT:8080/api/reconstruction/recordings/0003_20261222-201500
+```
 
 ## 2. Build the dots (PC)
 
@@ -80,7 +86,7 @@ cd env_reconstruction_host
 ./envrec.sh setup            # ends with "GPU: NVIDIA GeForce RTX 5070 ..." when the GPU is visible
 ```
 
-Build a recording. **Copy build command** in the 3D Scans tab gives this line:
+Build a recording, here in the terminal or [in the browser](#all-steps-in-the-browser):
 
 ```bash
 ./envrec.sh list  --robot ROBOT:8080
@@ -216,12 +222,10 @@ Settings in the panel (remembered by the browser):
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
 | Points shown | draws only a share of the points (evenly over the model), for phones and slow PCs |
 | Hide above / Hide below | hide everything above or below a height: look into rooms from above, lift furniture off the floor |
-
-| Show | hide the floor, the walls, the ceiling, the objects or the rest, e.g. to look into a room through its ceiling |
 | Show object boxes | the 3D boxes with their names |
 | Min. confidence | hides the objects the detector was less sure of: boxes, list and floor plan. The dots stay |
 
-Build up, Parts, Show and the objects need the [analysis](#floor-walls-and-objects); models without
+Build up, Parts and the objects need the [analysis](#floor-walls-and-objects); models without
 it show everything else.
 
 **Download** in the list of models gives the `cloud.ply` for CloudCompare and similar tools.

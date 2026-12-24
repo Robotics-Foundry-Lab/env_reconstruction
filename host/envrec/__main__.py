@@ -179,7 +179,7 @@ def main(argv=None):
     lp.add_argument('--robot', required=True, help='address of the robot, e.g. 192.168.1.50:8080')
     bp = sub.add_parser('build', help='download, build the dots and upload them')
     bp.add_argument('--robot', help='address of the robot, e.g. 192.168.1.50:8080')
-    bp.add_argument('--recording', help='recording id from the 3D Scans tab / list')
+    bp.add_argument('--recording', help='recording id from ./envrec.sh list')
     bp.add_argument('--bag', help='a local bag folder instead of downloading, relative to work/')
     bp.add_argument('--name', help='model name in the web UI (default: Scan <number> <date>)')
     bp.add_argument('--voxel', type=float, default=0.02,

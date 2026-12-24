@@ -129,8 +129,6 @@ const POINT_VERTEX = /* glsl */ `
   attribute float seen;    // 0..1 along the camera path
   uniform int uMode;       // 0 photo, 1 height, 2 parts and objects
   uniform sampler2D uPalette;
-  uniform vec4 uParts;     // 1: show other, floor, wall, ceiling
-  uniform float uObjects;  // 1: show the objects
   uniform float uSelected; // segment that stands out, -1: none
   uniform float uSeen;     // show what was seen up to here, above 1: all
   uniform vec4 uBox;       // cutting box: centre x y, cos and sin of its angle
@@ -154,11 +152,6 @@ const POINT_VERTEX = /* glsl */ `
   void main() {
     vec4 world = modelMatrix * vec4(position, 1.0);
     bool hide = world.z < uClip.x || world.z > uClip.y || seen > uSeen;
-    if (segment < 0.5) hide = hide || uParts.x < 0.5;
-    else if (segment < 1.5) hide = hide || uParts.y < 0.5;
-    else if (segment < 2.5) hide = hide || uParts.z < 0.5;
-    else if (segment < 3.5) hide = hide || uParts.w < 0.5;
-    else hide = hide || uObjects < 0.5;
     if (uBoxHalf.x > 0.0) {
       vec2 d = world.xy - uBox.xy;
       vec2 b = vec2(d.x * uBox.z + d.y * uBox.w, d.y * uBox.z - d.x * uBox.w);
@@ -278,8 +271,6 @@ export class PointCloud {
         uRamp: { value: new THREE.Vector2(0, 2.5) },
         uClip: { value: new THREE.Vector2(-1e9, 1e9) },
         uPalette: { value: palette() },
-        uParts: { value: new THREE.Vector4(1, 1, 1, 1) },
-        uObjects: { value: 1 },
         uSelected: { value: -1 },
         uSeen: { value: 2 },
         uBox: { value: new THREE.Vector4(0, 0, 1, 0) },
@@ -300,13 +291,6 @@ export class PointCloud {
   setRamp(lo, hi) { this.material.uniforms.uRamp.value.set(lo, hi); }
   setClip(lo, hi) { this.material.uniforms.uClip.value.set(lo, hi); }
   get clip() { return this.material.uniforms.uClip.value; }
-
-  // {other, floor, wall, ceiling, objects}: which parts to draw
-  setParts(show) {
-    const u = this.material.uniforms;
-    u.uParts.value.set(...['other', 'floor', 'wall', 'ceiling'].map((k) => (show[k] === false ? 0 : 1)));
-    u.uObjects.value = show.objects === false ? 0 : 1;
-  }
 
   set selected(segment) { this.material.uniforms.uSelected.value = segment ?? -1; }
   // 0..1 along the camera path: only what was seen by then. null: everything
@@ -329,8 +313,6 @@ export class PointCloud {
     const u = this.material.uniforms;
     const [x, y, z] = [this.positions[3 * i], this.positions[3 * i + 1], this.positions[3 * i + 2]];
     if (z < u.uClip.value.x || z > u.uClip.value.y) return false;
-    const segment = this.segments ? this.segments[i] : 0;
-    if (segment <= PARTS.ceiling ? !u.uParts.value.getComponent(segment) : !u.uObjects.value) return false;
     if (this.seen && this.seen[i] / 65535 > u.uSeen.value) return false;
     const half = u.uBoxHalf.value;
     if (half.x > 0) {
