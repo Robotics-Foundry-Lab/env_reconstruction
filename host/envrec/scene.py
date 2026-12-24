@@ -11,6 +11,8 @@ Works on a finished cloud.ply and needs no NVBLOX. Results, uploaded next to the
   scene.json   planes, objects (label, box, size), facts for the web UI
   points.bin   per dot, in the order of cloud.ply: uint16 segment, then for all dots uint16 "first
                seen" (0..65535 along the camera path in meta.json) for the replay
+  photo_*.jpg  the photos that show the objects best, number = position in the camera path; which
+               ones belong to an object, and its outline in them, is under "views" in scene.json
 """
 
 import copy
@@ -18,7 +20,7 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -34,6 +36,8 @@ from .path import camera_path, posed_photos
 LOG = logging.getLogger('envrec.scene')
 
 OTHER, FLOOR, WALL, CEILING, FIRST_OBJECT = 0, 1, 2, 3, 10
+VIEWS = 3                       # photos per object for the web UI
+VIEW_ANGLES = (30, 20, 10)      # deg: they look from directions this far apart, the first that gives enough
 NEAR_WALL = 0.05   # m: dots this close to a wall belong to it, not to the furniture before it
 # Things that are part of a wall or lie flat on the floor: they keep the dots of that surface
 FLAT = {'door', 'window', 'curtain', 'mirror', 'radiator', 'picture', 'rug', 'whiteboard'}
@@ -157,6 +161,17 @@ def lift(p: np.ndarray, view: View, mask: np.ndarray, voxel: float) -> np.ndarra
     return i[keep[piece]]
 
 
+class Found(NamedTuple):
+    """One detection of a thing."""
+
+    photo: int
+    mask: np.ndarray    # packed bits
+    word: str
+    score: float
+    dots: np.ndarray    # the dots under the mask
+    rough: bool         # the mask is only a box, see WHOLE_BOX
+
+
 class Thing:
     """An object, seen in one or more photos."""
 
@@ -165,15 +180,15 @@ class Thing:
         self.words: Dict[str, float] = {}
         self.photos: List[int] = []
         self.scores: List[float] = []
-        self.masks: List[Tuple[int, np.ndarray]] = []   # (photo, packed mask)
+        self.found: List[Found] = []
 
-    def add(self, dots, photo, word, score, mask):
+    def add(self, dots, photo, word, score, mask, rough=False):
         self.inside[dots] += score
         self.words[word] = self.words.get(word, 0) + score
         if photo not in self.photos:
             self.photos.append(photo)
         self.scores.append(score)
-        self.masks.append((photo, np.packbits(mask)))
+        self.found.append(Found(photo, np.packbits(mask), word, score, dots, rough))
 
     def merge(self, other):
         self.inside += other.inside
@@ -181,14 +196,14 @@ class Thing:
             self.words[word] = self.words.get(word, 0) + score
         self.photos = sorted(set(self.photos) | set(other.photos))
         self.scores += other.scores
-        self.masks += other.masks
+        self.found += other.found
 
     def best_views(self, photos: List[Dict], size, count: int = 3) -> List[Tuple[int, np.ndarray]]:
         """The photos that show it best: large, sharp and not cut off by the picture's edge."""
         w, h = size
         clear = np.median([f['sharpness'] for f in photos])
         best: Dict[int, Tuple[float, np.ndarray]] = {}
-        for k, packed in self.masks:
+        for k, packed, *_ in self.found:
             m = np.unpackbits(packed, count=w * h).reshape(h, w).astype(bool)
             cut = m[0].mean() + m[-1].mean() + m[:, 0].mean() + m[:, -1].mean()
             value = (np.sqrt(min(m.mean(), 0.15)) * min(1.0, photos[k]['sharpness'] / clear)
@@ -242,7 +257,7 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
             if best is None:
                 best = Thing(n)
                 things.append(best)
-            best.add(dots, k, d['label'], d['score'], d['mask'])
+            best.add(dots, k, d['label'], d['score'], d['mask'], d.get('rough', False))
     # what looked like two things from different sides may have grown together
     merged = True
     while merged:
@@ -261,6 +276,48 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
         t.share = np.where(looks > 0, t.inside / np.maximum(looks, 1e-6), 0)
         t.dots = (t.share > (0.6 if t.word in WHOLE_BOX else 0.4)) & (t.inside > 0)
     return things
+
+
+def outline(found: Found, size) -> List[List[List[float]]]:
+    """The mask's outline as polygons, x and y as 0..1 of the photo."""
+    w, h = size
+    mask = np.unpackbits(found.mask, count=w * h).reshape(h, w)
+    if found.rough:
+        x, y, bw, bh = cv2.boundingRect(mask)
+        lines = [np.array([[x, y], [x + bw, y], [x + bw, y + bh], [x, y + bh]])]
+    else:
+        lines, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        largest = max(map(cv2.contourArea, lines), default=0)
+        lines = [cv2.approxPolyDP(c, 1.5, True)[:, 0] for c in lines
+                 if cv2.contourArea(c) >= max(0.03 * largest, 1)]
+    return [np.round(c / [w, h], 4).tolist() for c in lines if len(c) > 2]
+
+
+def pick_views(thing: Thing, dots: np.ndarray, center, photos: List[Dict], size) -> List[Dict]:
+    """The surest detections behind an object that look at it from clearly different directions.
+    dots: the dots the object has in the end. If it was only seen from about one side, the photos
+    that differ most fill up the VIEWS. turn: degrees between the directions of a photo and the first."""
+    mine = [f for f in thing.found if np.isin(f.dots, dots).mean() > 0.3] or thing.found
+    best: Dict[int, Found] = {}
+    for f in sorted(mine, key=lambda f: -f.score):
+        best.setdefault(f.photo, f)
+    mine = list(best.values())
+    ways = np.array([np.asarray(center) - photos[f.photo]['T'][:3, 3] for f in mine])
+    ways /= np.maximum(np.linalg.norm(ways, axis=1, keepdims=True), 1e-6)
+    apart = np.degrees(np.arccos(np.clip(ways @ ways.T, -1, 1)))
+    for angle in VIEW_ANGLES:
+        chosen: List[int] = []
+        for i in range(len(mine)):
+            if len(chosen) < VIEWS and np.all(apart[i, chosen] > angle):
+                chosen.append(i)
+        if len(chosen) == VIEWS:
+            break
+    while len(chosen) < min(VIEWS, len(mine)):
+        rest = [i for i in range(len(mine)) if i not in chosen]
+        chosen.append(max(rest, key=lambda i: apart[i, chosen].min()))
+    return [{'photo': photos[mine[i].photo]['number'], 'label': mine[i].word,
+             'score': round(float(mine[i].score), 2), 'turn': round(float(apart[i, chosen[0]])),
+             'outline': outline(mine[i], size)} for i in chosen]
 
 
 def touching(p: np.ndarray, a: np.ndarray, b: np.ndarray, reach: float) -> bool:
@@ -455,7 +512,7 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
     if find:
         # blurred photos give wrong names; and more photos than this add time but no objects
         sharp = 0.3 * np.median([f['sharpness'] for f in photos])
-        use = [f for f in photos if f['sharpness'] >= sharp]
+        use = [{**f, 'number': k} for k, f in enumerate(photos) if f['sharpness'] >= sharp]
         use = use[::int(np.ceil(len(use) / max_photos))]
         room = is_floor | (n[:, 2] < -0.35) & (p[:, 2] > floor_z + 1.2)
         room |= near_wall(p, fit_walls(p, n, ~is_floor, floor_z, voxel), NEAR_WALL)
@@ -493,7 +550,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
         if max(box['size']) < 0.08:
             continue
         score = float(np.mean(sorted(t.scores)[-5:]))
-        objects.append({'label': word, 'score': score, 'photos': len(t.photos), 'dots': i, **box})
+        objects.append({'label': word, 'score': score, 'photos': len(t.photos), 'dots': i, 'thing': t,
+                        **box})
     kept: List[Dict] = []
     for o in objects:                           # the same place under another name: the surer one
         rival = next((k for k in kept if len(np.intersect1d(k['dots'], o['dots'], True))
@@ -516,7 +574,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
         listed.append({'segment': FIRST_OBJECT + k, 'name': name, 'label': o['label'],
                        'score': round(o['score'], 2), 'photos': o['photos'],
                        'center': np.round(o['center'], 3).tolist(),
-                       'size': np.round(o['size'], 3).tolist(), 'yaw': round(float(o['yaw']), 4)})
+                       'size': np.round(o['size'], 3).tolist(), 'yaw': round(float(o['yaw']), 4),
+                       'views': pick_views(o['thing'], o['dots'], o['center'], use, size)})
 
     cell = np.unique(np.floor(p[segment == FLOOR][:, :2] / 0.05).astype(int), axis=0)
     level_top = p[(segment == CEILING) & (n[:, 2] < -0.95), 2]
@@ -579,8 +638,24 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
         p, photos, rec.K, rec.size, poses, np.array([n['stamp'] for n in nodes]),
         np.array(info.k, float).reshape(3, 3), (info.width, info.height), meta['voxel'],
         meta.get('max_depth', 4.0), find, name=name)
+    clear(model)
     write_scene(model, scene, segment, seen)
+    # without lens distortion, like the outlines
+    for k in sorted({view['photo'] for o in scene['objects'] for view in o['views']}):
+        cv2.imwrite(str(model / f'photo_{k:04d}.jpg'), rec.decode_photo(photos[k]['jpeg'])[..., ::-1],
+                    [cv2.IMWRITE_JPEG_QUALITY, 85])
     LOG.info('Scene analysis: %.1f min', (time.time() - t0) / 60)
+
+
+def scene_files(model: Path) -> List[str]:
+    """What the analysis has written for this model, scene.json last."""
+    names = ['points.bin', *sorted(f.name for f in model.glob('photo_*.jpg')), 'scene.json']
+    return [name for name in names if (model / name).exists()]
+
+
+def clear(model: Path):
+    for name in scene_files(model):
+        (model / name).unlink()
 
 
 def write_scene(folder: Path, scene: Dict, segment: np.ndarray, seen: np.ndarray):

@@ -11,7 +11,8 @@ Work folder per recording:
   work/<recording>/bag/            the downloaded recording (not downloaded twice)
   work/<recording>/model_nvblox/   cloud.ply (the point cloud, also for the web UI),
                                    trajectory.json (smooth path), preview.jpg, meta.json,
-                                   scene.json and points.bin (floor, walls, objects)
+                                   scene.json, points.bin and photo_*.jpg
+                                   (floor, walls, objects and photos of them)
 """
 
 import argparse
@@ -26,7 +27,6 @@ import time
 
 LOG = logging.getLogger('envrec')
 MODEL = 'model_nvblox'
-SCENE_FILES = ('points.bin', 'scene.json')
 
 
 def model_name(rec_id: str) -> str:
@@ -67,6 +67,7 @@ def cmd_build(args):
     if not torch.cuda.is_available():
         raise SystemExit('No CUDA GPU visible in the container (NVIDIA Container Toolkit?)')
     import numpy as np
+    from . import scene
     from .dots import build
     model = root / MODEL
     LOG.info('== NVBLOX on %s', torch.cuda.get_device_name(0))
@@ -93,8 +94,7 @@ def cmd_build(args):
         'path': [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()]
                  for T in result['cameras']],
     }))
-    for name in SCENE_FILES:  # of an earlier build, they don't fit the new dots
-        (model / name).unlink(missing_ok=True)
+    scene.clear(model)  # of an earlier build, it doesn't fit the new dots
     if not args.no_scene:
         torch.cuda.empty_cache()  # NVBLOX is done, the object detector needs the memory
         analyse(args, bag, model)
@@ -110,8 +110,7 @@ def analyse(args, bag: Path, model: Path):
         scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects,
                   not args.no_names)
     except Exception:
-        for name in SCENE_FILES:
-            (model / name).unlink(missing_ok=True)
+        scene.clear(model)
         if args.cmd == 'analyse':
             raise
         LOG.exception('The scene analysis failed. The model itself is fine')
@@ -127,6 +126,7 @@ def cmd_analyse(args):
 
 def upload(args, rec_id: str, model: Path):
     from .robot import Robot
+    from .scene import scene_files
     if not args.robot:
         LOG.info('No --robot: not uploading')
         return
@@ -137,7 +137,7 @@ def upload(args, rec_id: str, model: Path):
     files = [meta.get('web_file', 'cloud.ply')]
     if (model / 'preview.jpg').exists():
         files.append('preview.jpg')
-    files += [f for f in SCENE_FILES if (model / f).exists()]
+    files += scene_files(model)
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
     LOG.info('Uploaded "%s": open the 3D Scans tab on the robot', meta['name'])

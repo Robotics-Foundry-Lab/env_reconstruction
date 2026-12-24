@@ -125,13 +125,15 @@ model built earlier, or to look for other things, run it alone; the dots are not
 | `--no-objects` | only floor, walls and ceiling; needs no models |
 | `--no-scene` (`build` only) | no analysis at all |
 
-It adds two files to the model: `scene.json` (floor, walls, objects with their boxes) and
-`points.bin` (for each dot, the part it belongs to and when the camera first saw it).
+It adds to the model: `scene.json` (floor, walls, objects with their boxes), `points.bin` (for each
+dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`, up to three photos per
+object: the surest detections from directions at least 10° apart, or if the robot saw it only from
+about one side, the photos that differ most.
 
 The first run downloads three models from Hugging Face into `work/.cache` (about 11 GB). They run one
 after the other and need up to 6 GB of free GPU memory; the analysis takes about 6 s per photo, 6 min
 for a room. With `--objects` the detector's words stay as they are.
-After that no internet is needed, and the photos never leave the PC. **If your pipeline is older than
+After that no internet is needed. Photos go only to your robot, never to the internet. **If your pipeline is older than
 this feature**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
 needs new packages.
 
@@ -173,6 +175,8 @@ In the **3D Scans** tab:
   robot at its place. You can turn and zoom meanwhile.
 - **Objects**: a click on a box's object, in the model or in the list, selects it, shows its size and
   flies there. A second click in the list, or a click beside it, goes back to all of them.
+- **Photos of an object**: the selected object shows up to three photos it was found in (top left), from
+  different directions if there are any, with the confidence of each and its angle to the first. Click one to see the whole photo with the outline.
 - **Cut box**: drag the six white dots to cut the model open from any side.
 - **Floor plan**: walls with their lengths, floor and objects from above, to look at (click to zoom) or save as PNG.
 - **Speed** is the speed of both Fly mode and the replay (0.05–5 m/s); the wheel changes it while
@@ -191,6 +195,7 @@ Settings in the panel (remembered by the browser):
 
 | Show | hide the floor, the walls, the ceiling, the objects or the rest, e.g. to look into a room through its ceiling |
 | Show object boxes | the 3D boxes with their names |
+| Min. confidence | hides the objects the detector was less sure of: boxes, list and floor plan. The dots stay |
 
 Build up, Parts, Show and the objects need the [analysis](#floor-walls-and-objects); models without
 it show everything else.

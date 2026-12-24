@@ -66,7 +66,11 @@ class Robot:
             tmp.replace(path)
 
     def upload(self, name: str, folder: Path, files: List[str]):
+        no_photos = False
         for fname in files:
+            photo = fname.startswith('photo_')
+            if photo and no_photos:
+                continue
             path = folder / fname
             size = path.stat().st_size
             LOG.info('Uploading %s (%.1f MB)', fname, size / 1e6)
@@ -76,13 +80,20 @@ class Robot:
             conn.putheader('Content-Length', str(size))
             conn.endheaders()
             with open(path, 'rb') as fh:
-                while True:
-                    chunk = fh.read(CHUNK)
-                    if not chunk:
-                        break
-                    conn.send(chunk)
+                try:
+                    while True:
+                        chunk = fh.read(CHUNK)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                except ConnectionError:     # refused before all was sent: the answer says why
+                    pass
             res = conn.getresponse()
             body = res.read().decode(errors='replace')
             conn.close()
-            if res.status >= 300:
+            if photo and res.status == 400:
+                no_photos = True    # the rest of the model is fine without them
+                LOG.warning('The feature manager on the robot is too old for photos of the objects: '
+                            'update it, then upload again')
+            elif res.status >= 300:
                 raise RuntimeError(f'Upload of {fname} failed: {res.status} {body}')
