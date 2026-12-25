@@ -40,6 +40,7 @@ LOG = logging.getLogger('envrec.scene')
 OTHER, FLOOR, WALL, CEILING, FIRST_OBJECT = 0, 1, 2, 3, 10
 VIEWS = 3                       # photos per object for the web UI
 VIEW_ANGLES = (30, 20, 10)      # deg: they look from directions this far apart, the first that gives enough
+SURE_FIND = 0.6    # score from which the detector's word counts more than an unsure other name
 NEAR_WALL = 0.05   # m: dots this close to a wall belong to it, not to the furniture before it
 # Things that are part of a wall or lie flat on the floor: they keep the dots of that surface
 FLAT = {'door', 'window', 'curtain', 'mirror', 'radiator', 'picture', 'rug', 'whiteboard'}
@@ -50,7 +51,7 @@ WHOLE_BOX = {'bed', 'sofa'}
 ALIKE = [{'chair', 'office chair', 'armchair', 'stool'}, {'table', 'desk'}, {'sofa', 'armchair', 'bed'},
          {'cabinet', 'wardrobe', 'shelf', 'refrigerator', 'chest of drawers'},
          {'box', 'trash bin', 'suitcase', 'basket'}, {'tv', 'monitor', 'laptop'},
-         {'clothes', 'backpack', 'bag', 'pillow', 'blanket'}, {'window', 'mirror', 'picture'}]
+         {'clothes', 'backpack', 'bag', 'pillow', 'blanket'}, {'window', 'mirror'}]
 
 
 # Large things with one name that touch each other are pieces of one: a rug behind table legs, the seat
@@ -179,6 +180,7 @@ class Thing:
 
     def __init__(self, n: int):
         self.inside = np.zeros(n, np.float32)   # how often a dot was under the mask
+        self.where = np.zeros(0, int)           # the dots that ever were
         self.words: Dict[str, float] = {}
         self.photos: List[int] = []
         self.scores: List[float] = []
@@ -186,6 +188,7 @@ class Thing:
 
     def add(self, dots, photo, word, score, mask, rough=False):
         self.inside[dots] += score
+        self.where = np.union1d(self.where, dots)
         self.words[word] = self.words.get(word, 0) + score
         if photo not in self.photos:
             self.photos.append(photo)
@@ -193,7 +196,8 @@ class Thing:
         self.found.append(Found(photo, np.packbits(mask), word, score, dots, rough))
 
     def merge(self, other):
-        self.inside += other.inside
+        self.inside[other.where] += other.inside[other.where]
+        self.where = np.union1d(self.where, other.where)
         for word, score in other.words.items():
             self.words[word] = self.words.get(word, 0) + score
         self.photos = sorted(set(self.photos) | set(other.photos))
@@ -214,6 +218,13 @@ class Thing:
                 best[k] = (value, m)
         order = sorted(best, key=lambda k: -best[k][0])[:count]
         return [(k, best[k][1]) for k in order]
+
+    def overlap(self, here: np.ndarray, count: int) -> Tuple[float, float]:
+        """Like overlap() with the dots marked in here, count of them. Looks only at its own dots: a
+        room has a million, and there are hundreds of finds to compare with each other."""
+        both = np.count_nonzero(here[self.where])
+        return (both / max(1, min(count, len(self.where))),
+                both / max(1, count + len(self.where) - both))
 
     @property
     def word(self) -> str:
@@ -251,9 +262,9 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
             for t in things:
                 if k in t.photos and t.word == d['label']:
                     # two of a kind in one photo are two things, unless the masks overlap a lot
-                    if overlap(here, t.inside > 0)[0] < 0.6:
+                    if t.overlap(here, len(dots))[0] < 0.6:
                         continue
-                share, union = overlap(here, t.inside > 0)
+                share, union = t.overlap(here, len(dots))
                 if (alike(d['label'], t.word) or union > 0.5) and share > best_share:
                     best, best_share = t, share
             if best is None:
@@ -265,10 +276,15 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
     while merged:
         merged = False
         for a in range(len(things)):
+            if a >= len(things):                # they become fewer on the way
+                break
+            here = np.zeros(n, bool)
+            here[things[a].where] = True
             for b in range(len(things) - 1, a, -1):
-                share, union = overlap(things[a].inside > 0, things[b].inside > 0)
+                share, union = things[b].overlap(here, len(things[a].where))
                 if (alike(things[a].word, things[b].word) and share > 0.4) or union > 0.5:
                     things[a].merge(things.pop(b))
+                    here[things[a].where] = True
                     merged = True
     for t in things:
         # votes of the photos that show this thing at all and see the dot
@@ -346,8 +362,18 @@ def give_names(p: np.ndarray, things: List[Thing], photos: List[Dict], size, vox
         word, piece, sure = name([(photos[k], m) for k, m in t.best_views(photos, size)], guess)
         LOG.debug('%s -> %s%s %.2f', guess, 'part of ' if piece else '', word or 'nothing', sure)
         known = any(word == g or alike(word, g) for g in guess)
+        if len(t.photos) >= 3 and np.mean(sorted(t.scores)[-5:]) >= SURE_FIND:
+            # a sure find is only renamed by a surer name, and only dropped if it is surely nothing
+            if not word and sure > 0.7:
+                continue
+            if t.words.get('person', 0) > 0.5 * t.words[guess[0]]:
+                word, piece = 'person', False       # and not the clothes they wear
+            elif sure >= 0.25 and (word == guess[0] or alike(word, guess[0])):
+                piece = False
+            elif sure < (0.7 if piece else 0.9):
+                word, piece = guess[0], False
         # few photos, an unsure detector and an unsure name together are no object
-        if not word or sure < (0.25 if known else 0.5) \
+        elif not word or sure < (0.25 if known else 0.5) \
                 or sure * np.mean(t.scores) * len(t.photos) < 0.8:
             continue
         t.words = {word: sum(t.words.values())}
@@ -618,8 +644,8 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     find = name = None
     if objects:
         try:
-            from .objects import Finder, groups
-            finder = Finder(groups(words) if words else None)
+            from .objects import Finder, clean_words
+            finder = Finder(clean_words(words) if words else None)
 
             def find(photo):
                 image = rec.decode_photo(photo['jpeg'])
@@ -627,8 +653,8 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
                 steps.photo(photo['number'], image, found)
                 return found
         except (ImportError, OSError) as err:   # no internet on the first run, or an old image
-            LOG.warning('No objects, only floor and walls. The object detector did not load '
-                        '(internet needed once; after an update run ./envrec.sh setup): %s', err)
+            LOG.warning('No objects, only floor and walls: SAM 3 did not load. The first time it needs '
+                        'internet and ./envrec.sh login; after an update ./envrec.sh setup. %s', err)
     if find and names and not words:            # words that were asked for stay as they are
         namer = None
 

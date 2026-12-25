@@ -219,6 +219,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         datefmt='%H:%M:%S', stream=sys.stdout)
+    logging.getLogger('httpx').setLevel(logging.WARNING)     # a line per request to Hugging Face
     {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload,
      'download': cmd_download, 'path': cmd_path, 'gui': cmd_gui}[args.cmd](args)
 

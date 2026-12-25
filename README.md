@@ -84,7 +84,14 @@ Get the pipeline from the robot (or from this repo's `host/` folder) and build t
 curl -L http://ROBOT:8080/api/reconstruction/pipeline.tar.gz | tar xz
 cd env_reconstruction_host
 ./envrec.sh setup            # ends with "GPU: NVIDIA GeForce RTX 5070 ..." when the GPU is visible
+./envrec.sh login            # once, for SAM 3, see below
 ```
+
+SAM 3 finds the objects, and Meta gives it only to approved Hugging Face accounts: ask for access on
+[its page](https://huggingface.co/facebook/sam3), then create a token under
+[Settings > Access Tokens](https://huggingface.co/settings/tokens) that may read gated repos, and paste
+it after `login`. It is stored in `work/.cache/huggingface/token`, readable only for you. Without it
+the dots are built all the same, but the analysis finds only floor and walls.
 
 Build a recording, here in the terminal or [in the browser](#all-steps-in-the-browser):
 
@@ -159,18 +166,20 @@ dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`,
 object: the surest detections from directions at least 10° apart, or if the robot saw it only from
 about one side, the photos that differ most.
 
-The first run downloads three models from Hugging Face into `work/.cache` (about 11 GB). They run one
-after the other and need up to 6 GB of free GPU memory; the analysis takes about 6 s per photo, 6 min
+The first run downloads two models from Hugging Face into `work/.cache` (about 12 GB) and needs
+[`./envrec.sh login`](#2-build-the-dots-pc). They run one after the other and need up to 6 GB of free
+GPU memory; the analysis takes about 4.5 s per photo, 4 min
 for a room. With `--objects` the detector's words stay as they are.
 After that no internet is needed. Photos go only to your robot, never to the internet. **If your pipeline is older than
-this feature**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
-needs new packages.
+this feature, or from before SAM 3**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
+needs new packages. SAM 3 also needs the `login` once.
 
 ## 3. View it (browser)
 
 In the **3D Scans** tab:
 
-- **Orbit**: drag to rotate, right-drag to pan, wheel to zoom.
+- **Orbit**: drag to rotate, right-drag to pan, wheel to zoom. Zooming in goes on past the point you
+  orbit around; double-click a point to turn around that one.
 - **Fly**: drag to look; W A S D to move; Q / E down and up; Shift for 4x speed; the wheel sets
   the speed. On a touch screen, one finger looks and two fingers move.
   Phones get smaller boxes with short texts; the speed shows while flying or replaying.
@@ -408,7 +417,7 @@ are left out.
 ```mermaid
 flowchart TB
     cloud[("cloud.ply")] --> room["1. Floor, walls, ceiling<br/>from the shape"]
-    photos["sharp photos"] --> dino["2. LLMDet:<br/>which words, where"] --> sam["SAM 2.1:<br/>exact outline"]
+    photos["sharp photos"] --> sam["2. SAM 3: which words,<br/>where, exact outline"]
     sam --> lift["3. Outline onto the dots<br/>this photo sees"]
     cloud --> lift
     lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> name["5. Qwen3-VL looks<br/>and names it"] --> box["6. Upright 3D box"]
@@ -420,9 +429,8 @@ flowchart TB
    height the robot drives on. The ceiling is larger pieces with dots facing down, high above the floor. Walls are upright planes, found by trying many random ones and keeping those with the
    most dots (RANSAC). A wall must be large enough and mostly filled. Slanted ones count only if they
    are nearly complete, because walls usually stand square to each other.
-2. **Objects in the photos.** [LLMDet](https://huggingface.co/iSEE-Laboratory/llmdet_large)
-   gets a list of words and marks where it sees them. [SAM 2.1](https://huggingface.co/facebook/sam2.1-hiera-large)
-   draws the exact outline in each frame. Blurred photos are left out.
+2. **Objects in the photos.** [SAM 3](https://huggingface.co/facebook/sam3) gets a list of words
+   and gives the exact outline of everything that fits one of them. Blurred photos are left out.
 3. **From the photo to 3D.** Every dot that the photo sees and that lies inside the outline belongs to
    the object. Dots far behind it, seen past its edge, are removed.
 4. **The same object in many photos** has mostly the same dots. Such finds are joined, also when the names are
@@ -430,7 +438,8 @@ flowchart TB
    agree, and the name with the best total score wins. One photo alone is not enough for an object.
 5. **The name.** The detector takes the closest word of its list even if none fits. So
    [Qwen3-VL 4B](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct), a language model that sees pictures,
-   gets the best photos of each object with a red line around it and says what it is. Pieces of one
+   gets the best photos of each object with a red line around it and says what it is. If SAM 3 is sure
+   (0.6 or more, in at least 3 photos), only a surer answer changes its word. Pieces of one
    thing are joined, and what is nothing, or seen too rarely and unsurely, is dropped.
 6. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
@@ -454,7 +463,7 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
 | `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
-| `objects.py` | `Finder`: the detector and the segmenter, `WORDS` it looks for |
+| `objects.py` | `Finder`: SAM 3 and the `WORDS` it looks for |
 | `names.py` | `Namer`: the question to the vision language model, `SAME` for words that mean the same |
 | `export.py`, `robot.py` | write `cloud.ply`, download and upload |
 
@@ -474,7 +483,7 @@ docs/                   figures of this README and the script that draws them
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
 `feature_manager`: `feature_manager/reconstruction.py` and `web/scans/` (`points.js` draws the
-point clouds, `insight.js` the object boxes and the cut box, `plan.js` the floor plan). The folders it serves are
+point clouds, `insight.js` the object boxes and the cut box, `orbit.js` the Orbit controls, `plan.js` the floor plan). The folders it serves are
 set under `reconstruction:` in `features.yml`.
 
 ## Limits
