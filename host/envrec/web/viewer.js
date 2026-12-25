@@ -2,8 +2,8 @@
 // in the robot's 3D Scans tab: scans/ holds copies of points.js and insight.js of feature_manager.
 
 import * as THREE from 'three';
-import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { ObjectBoxes } from './scans/insight.js';
+import { roomControls } from './scans/orbit.js';
 import { EdlPass, FIRST_OBJECT, PARTS, PointCloud, parsePly, parseSegments, shuffle } from './scans/points.js';
 
 const BACKGROUND = 0x0d1014;
@@ -27,9 +27,7 @@ export class Viewer {
     this.grid.rotation.x = Math.PI / 2;
     this.scene.add(this.grid);
     this.boxes = new ObjectBoxes(this.overlay, labels);
-    this.orbit = new OrbitControls(this.camera, this.renderer.domElement);
-    this.orbit.enableDamping = true;
-    this.orbit.maxDistance = 200;
+    this.orbit = roomControls(this.camera, this.renderer.domElement);
     this.orbit.addEventListener('start', () => { this.flight = null; });
     this.cloud = null;
     this.lines = {};
