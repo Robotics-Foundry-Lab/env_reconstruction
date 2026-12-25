@@ -183,3 +183,21 @@ main { flex: 1; min-height: 0; display: flex; }
   .steps, .side { width: auto; border: 0; }
   .stage { flex: none; height: 75vh; }
 }
+
+.merge { width: min(480px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 18px 20px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); color: var(--text); box-shadow: 0 12px 40px rgb(0 0 0 / 30%); }
+.merge::backdrop { background: rgb(8 12 18 / 55%); }
+.merge form { display: flex; flex-direction: column; gap: 12px; }
+.merge ul { max-height: 46vh; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.merge li + li { border-top: 1px solid var(--border); }
+.merge li label { display: grid; grid-template-columns: 18px 1fr auto; gap: 10px; align-items: center; padding: 8px 12px; cursor: pointer; }
+.merge li label:hover { background: var(--surface-2); }
+.merge li small { color: var(--muted); }
+.merge li[data-off="true"] label { opacity: .55; cursor: default; }
+.merge [role="alert"] { color: var(--bad); font-size: 13px; }
+.merge [role="alert"]:empty { display: none; }
+.merge footer { display: flex; justify-content: flex-end; gap: 8px; }
+.parts li { display: flex; align-items: center; gap: 8px; }
+.parts i { flex: none; width: 11px; height: 11px; border-radius: 3px; background: var(--part); }
+.parts li[data-out="true"] { color: var(--bad); }
+.matches { display: flex; flex-direction: column; gap: 10px; }
+.matches img { display: block; width: 100%; border-radius: 6px; margin-top: 4px; }

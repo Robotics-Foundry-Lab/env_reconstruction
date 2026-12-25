@@ -24,20 +24,22 @@ from scipy.spatial import cKDTree
 import torch
 import torch.nn.functional as F
 
-from .bagdata import Recording
+from .bagdata import open_recording, Recording
 from .export import write_cloud
-from .geometry import invert
-from .path import camera_path, posed_photos, save_path
+from .geometry import invert, Near
+from .path import camera_path, parts_of, posed_photos, save_path
 
 LOG = logging.getLogger('envrec.dots')
+CELL = 4.0              # m, the map moves between GPU and main memory in squares of this size
+MAX_BLOCKS = 200000     # of 8x8x8 voxels, 4 kB each, on the GPU before parts of the map move out
+SEE = 10.0              # m, how far photos are looked up in the map
 
 
 def tensor(x) -> torch.Tensor:
     return torch.tensor(np.asarray(x), dtype=torch.float32, device='cuda')
 
 
-def fuse(rec: Recording, nodes: List[Dict], poses: np.ndarray, voxel: float, max_depth: float):
-    """NVBLOX map of all depth images."""
+def empty_map(voxel: float, max_depth: float = 4.0) -> Mapper:
     params = MapperParams()
     p = params.get_projective_integrator_params()
     p.projective_integrator_max_integration_distance_m = max_depth
@@ -48,56 +50,176 @@ def fuse(rec: Recording, nodes: List[Dict], poses: np.ndarray, voxel: float, max
     q.mesh_integrator_min_weight = 0.1
     q.mesh_integrator_weld_vertices = True
     params.set_mesh_integrator_params(q)
-    mapper = Mapper(voxel, mapper_parameters=params)
+    m = params.get_block_memory_pool_params()
+    m.num_preallocated_blocks = 64  # default 2048: 260 MB for a feature layer that stays empty
+    params.set_block_memory_pool_params(m)
+    return Mapper(voxel, mapper_parameters=params)
+
+
+class World:
+    """An NVBLOX map of any size. Only the part around the camera is on the GPU, the rest waits in main
+    memory. A depth image changes nothing further away than max_depth, so the result is the same."""
+
+    def __init__(self, voxel: float, max_depth: float):
+        self.voxel, self.max_depth = voxel, max_depth
+        self.blocks: Dict[tuple, np.ndarray] = {}   # x, y, z of a block -> [8,8,8,2] distance, weight
+        self.cells: Dict[tuple, List[tuple]] = {}   # square of the floor -> its blocks
+        self.gpu, self.here, self.changed = None, set(), False
+        self.moves = 0
+
+    def around(self, eye: np.ndarray, reach: float) -> Mapper:
+        """The map on the GPU, with everything up to reach from the eye."""
+        need = self.squares(eye, reach)
+        if self.gpu is not None and need <= self.here:
+            return self.gpu
+        if self.gpu is not None:
+            more = sum(len(self.cells.get(c, ())) for c in need - self.here)
+            if self.gpu.tsdf_layer_view().num_blocks() + more > MAX_BLOCKS:
+                self.free()
+                self.moves += 1
+        if self.gpu is None:
+            self.gpu = empty_map(self.voxel, self.max_depth)
+            need = self.squares(eye, reach + CELL)      # so that it doesn't move again at once
+        new = need - self.here
+        put_blocks(self.gpu, [i for c in sorted(new) for i in self.cells.get(c, ())], self.blocks)
+        self.here |= new
+        return self.gpu
+
+    @staticmethod
+    def squares(eye: np.ndarray, reach: float) -> set:
+        (x0, y0), (x1, y1) = [np.floor((eye[:2] + r) / CELL).astype(int) for r in (-reach, reach)]
+        return {(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)}
+
+    def store(self):
+        """Copy what is on the GPU to main memory."""
+        if self.gpu is None or not self.changed:
+            return
+        blocks, index = self.gpu.tsdf_layer_view().get_all_blocks()
+        for k in range(0, len(blocks), 4000):
+            some = torch.stack(blocks[k:k + 4000]).cpu().numpy()
+            for i, block in zip(torch.stack(index[k:k + 4000]).tolist(), some):
+                i = tuple(i)
+                if i not in self.blocks:
+                    square = (int(np.floor(i[0] * 8 * self.voxel / CELL)),
+                              int(np.floor(i[1] * 8 * self.voxel / CELL)))
+                    self.cells.setdefault(square, []).append(i)
+                self.blocks[i] = block.copy()
+        self.changed = False
+
+    def free(self):
+        """Give the GPU memory back, the map stays."""
+        self.store()
+        self.gpu, self.here = None, set()
+        torch.cuda.empty_cache()
+
+
+def put_blocks(mapper: Mapper, index: List[tuple], blocks: Dict[tuple, np.ndarray]):
+    layer = mapper.tsdf_layer_view()
+    for k in range(0, len(index), 4000):
+        some = index[k:k + 4000]
+        data = torch.from_numpy(np.stack([blocks[i] for i in some])).to('cuda')
+        for at, block in zip(torch.tensor(some, dtype=torch.int32), data):
+            layer.allocate_block_at_index(at)
+            layer.get_block_at_index(at).copy_(block)
+
+
+def fuse(rec: Recording, nodes: List[Dict], poses: np.ndarray, voxel: float,
+         max_depth: float) -> World:
+    """NVBLOX map of all depth images."""
+    world = World(voxel, max_depth)
     K = np.array(rec.depth_info.k, float).reshape(3, 3)
     sensor = Sensor.from_camera(K[0, 0], K[1, 1], K[0, 2], K[1, 2],
                                 rec.depth_info.width, rec.depth_info.height)
     pose = {n['stamp']: T for n, T in zip(nodes, poses)}
+    # max_depth counts along the camera's axis, the corners of the image reach further. Plus some room
+    # for the voxels behind the surface
+    corners = np.array([[u, v, 1.0] for u in (0, rec.depth_info.width)
+                        for v in (0, rec.depth_info.height)]) @ np.linalg.inv(K).T
+    reach = max_depth * np.linalg.norm(corners, axis=1).max() + 0.5
     last = time.time()
     for k, (stamp, depth) in enumerate(rec.depth_images(pose)):
         if time.time() - last > 5:
             last = time.time()
             LOG.info('  fusing: depth image %d of %d', k + 1, len(pose))
+        mapper = world.around(pose[stamp][:3, 3], reach)
         mapper.add_depth_frame(tensor(np.where(depth > 0.2, depth, 0)),
                                tensor(pose[stamp]).cpu(), sensor)
-    return mapper
+        world.changed = True
+    world.store()
+    if not world.blocks:
+        raise RuntimeError('NVBLOX found no surface: are the depth images empty?')
+    if world.moves:
+        LOG.info('Large map: %d blocks, %.1f GB; its part on the GPU was changed %d times',
+                 len(world.blocks), len(world.blocks) * 4096 / 1e9, world.moves)
+    return world
 
 
-def surface_points(mapper: Mapper, step: float, eye: np.ndarray):
+def mesh_pieces(world: World, piece: int = 4000):
+    """The corners a, b, c of the triangles of NVBLOX's mesh, `piece` blocks of the map at a time.
+
+    While NVBLOX makes a mesh it needs about six times the memory of the map, too much for a whole
+    floor on an 8 GB GPU. So some blocks at a time are copied to a small map and meshed there."""
+    voxel, order = world.voxel, sorted(world.blocks)
+    corner = [(x, y, z) for x in (0, 1) for y in (0, 1) for z in (0, 1)]
+    for start in range(0, len(order), piece):
+        own = order[start:start + piece]
+        # the mesh of a block ends in the first voxels of the next blocks
+        need = {(x + i, y + j, z + k) for x, y, z in own for i, j, k in corner} & world.blocks.keys()
+        small = empty_map(voxel)
+        put_blocks(small, sorted(need), world.blocks)
+        small.update_color_mesh()
+        mesh = small.get_color_mesh()
+        v, f = mesh.vertices().float(), mesh.triangles().long()
+        if len(f):
+            abc = v[f]
+            # leave out the triangles of the neighbours, they come with their own piece
+            mine = torch.tensor(own, device='cuda')
+            low = mine.amin(0)
+            size = mine.amax(0) - low + 1
+            grid = torch.zeros(tuple(size.tolist()), dtype=torch.bool, device='cuda')
+            grid[tuple((mine - low).T)] = True
+            block = torch.floor((abc.mean(1) / voxel - 0.5) / 8).long() - low
+            ok = ((block >= 0) & (block < size)).all(1)
+            ok[ok.clone()] = grid[tuple(block[ok].T)]
+            yield abc[ok].unbind(1)
+        del small, mesh, v, f
+
+
+def surface_points(world: World, step: float, eye: np.ndarray):
     """Even points on NVBLOX's mesh with normals towards the cameras."""
-    mapper.update_color_mesh()
-    mesh = mapper.get_color_mesh()
-    v, f = mesh.vertices().float(), mesh.triangles().long()
-    a, b, c = v[f[:, 0]], v[f[:, 1]], v[f[:, 2]]
-    n = torch.cross(b - a, c - a, dim=1)
-    area = n.norm(dim=1) / 2
-    n = n / (2 * area[:, None]).clamp(min=1e-12)
     torch.manual_seed(0)
-    count = torch.floor(area / step ** 2 + torch.rand(len(area), device=area.device)).long()
-    j = torch.repeat_interleave(torch.arange(len(area), device=area.device), count)
-    r = torch.rand(len(j), 2, device=area.device)
-    s = r[:, :1].sqrt()
-    p = (1 - s) * a[j] + s * (1 - r[:, 1:]) * b[j] + s * r[:, 1:] * c[j]
-    p, n = p.cpu().numpy(), n[j].cpu().numpy()
-    near = eye[cKDTree(eye).query(p)[1]]
+    points, normals, total = [], [], 0.0
+    for a, b, c in mesh_pieces(world):
+        n = torch.cross(b - a, c - a, dim=1)
+        area = n.norm(dim=1) / 2
+        n = n / (2 * area[:, None]).clamp(min=1e-12)
+        count = torch.floor(area / step ** 2 + torch.rand(len(area), device=area.device)).long()
+        j = torch.repeat_interleave(torch.arange(len(area), device=area.device), count)
+        r = torch.rand(len(j), 2, device=area.device)
+        s = r[:, :1].sqrt()
+        p = (1 - s) * a[j] + s * (1 - r[:, 1:]) * b[j] + s * r[:, 1:] * c[j]
+        points.append(p.cpu().numpy())
+        normals.append(n[j].cpu().numpy())
+        total += float(area.sum())
+    if not points:
+        raise RuntimeError('NVBLOX found no surface: are the depth images empty?')
+    p, n = np.concatenate(points), np.concatenate(normals)
+    near = eye[cKDTree(eye).query(p, workers=-1)[1]]
     if np.mean(np.einsum('ij,ij->i', near - p, n) < 0) > 0.5:
         n = -n
-    LOG.info('NVBLOX: %.0f m2 of surface', float(area.sum()))
+    LOG.info('NVBLOX: %.0f m2 of surface', total)
     return p, n
 
 
-def surface_voxels(mapper: Mapper, voxel: float) -> np.ndarray:
+def surface_voxels(world: World) -> np.ndarray:
     """Centres of the voxels at or behind the surface: what NVBLOX publishes for the live view."""
-    blocks, index = mapper.tsdf_layer_view().get_all_blocks()
-    grid = torch.stack(torch.meshgrid(*[torch.arange(8, device='cuda')] * 3, indexing='ij'), -1)
-    out = []
-    for block, i in zip(blocks, index):
-        inside = (block[..., 0] <= 0) & (block[..., 1] > 0.1)
-        if inside.any():
-            out.append(((i.to('cuda') * 8 + grid + 0.5) * voxel)[inside])
-    if not out:
-        raise RuntimeError('NVBLOX found no surface: are the depth images empty?')
-    return torch.cat(out).cpu().numpy()
+    order, out = sorted(world.blocks), []
+    for k in range(0, len(order), 4000):
+        some = np.array(order[k:k + 4000])
+        block = np.stack([world.blocks[i] for i in order[k:k + 4000]])
+        b, *cell = np.nonzero((block[..., 0] <= 0) & (block[..., 1] > 0.1))
+        out.append(((some[b] * 8 + np.stack(cell, 1) + 0.5) * world.voxel).astype(np.float32))
+    return np.concatenate(out)
 
 
 def drop_small(cells: np.ndarray, min_cells: int) -> np.ndarray:
@@ -109,13 +231,14 @@ def drop_small(cells: np.ndarray, min_cells: int) -> np.ndarray:
     return np.bincount(label)[label] >= min_cells
 
 
-def visible_depth(mapper: Mapper, T: np.ndarray, K: np.ndarray, w: int, h: int) -> torch.Tensor:
+def visible_depth(world: World, T: np.ndarray, K: np.ndarray, w: int, h: int) -> torch.Tensor:
     """Distance along the camera axis to NVBLOX's surface per pixel, <= 0: none."""
+    mapper = world.around(T[:3, 3], SEE)
     return render_depth_image(mapper.tsdf_layer_view(), tensor(T).cpu(), tensor(K).cpu(), h, w,
-                              10.0, 200).to('cuda').reshape(h, w)
+                              SEE, 200).to('cuda').reshape(h, w)
 
 
-def colorize(rec: Recording, photos: List[Dict], mapper: Mapper, p: np.ndarray, n: np.ndarray,
+def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n: np.ndarray,
              best: int = 4):
     """Blends the best few photos per point: sharp, close, seen from the front, not hidden.
     Returns colours and a mask of the points that any photo sees."""
@@ -123,14 +246,23 @@ def colorize(rec: Recording, photos: List[Dict], mapper: Mapper, p: np.ndarray, 
     K = rec.K
     half = K.copy()
     half[:2] /= 2
-    pt, nt = tensor(p), tensor(n)
-    score = torch.zeros(len(p), best, device='cuda')
-    color = torch.zeros(len(p), best, 3, device='cuda')
-    source = torch.zeros(len(p), best, dtype=torch.long, device='cuda')
+    # in main memory, each photo only needs the points around it on the GPU
+    score = torch.zeros(len(p), best)
+    color = torch.zeros(len(p), best, 3)
+    source = torch.zeros(len(p), best, dtype=torch.int32)
     ref = np.median([f['sharpness'] for f in photos])
+    near = Near(p)
+    last = time.time()
     for i, f in enumerate(photos):
+        if time.time() - last > 5:
+            last = time.time()
+            LOG.info('  colours: photo %d of %d', i + 1, len(photos))
         T = f['T']
-        zmap = visible_depth(mapper, T, half, w // 2, h // 2)
+        zmap = visible_depth(world, T, half, w // 2, h // 2)
+        some = near(T[:3, 3], SEE + 0.5)
+        if not len(some):
+            continue
+        pt, nt = tensor(p[some]), tensor(n[some])
         W = tensor(invert(T))
         q = pt @ W[:3, :3].T + W[:3, 3]
         z = q[:, 2].clamp(min=1e-3)
@@ -139,34 +271,39 @@ def colorize(rec: Recording, photos: List[Dict], mapper: Mapper, p: np.ndarray, 
         zs = zmap[(v / 2).long().clamp(0, h // 2 - 1), (u / 2).long().clamp(0, w // 2 - 1)]
         cos = (F.normalize(tensor(T[:3, 3]) - pt, dim=1) * nt).sum(1)
         ok &= ((z - zs).abs() < 0.03 + 0.01 * z) & (cos > 0.05)
-        s = torch.where(ok, min(f['sharpness'] / ref, 2.0) ** 2 * cos.clamp(min=0)
-                        / z.clamp(min=0.5), torch.zeros_like(z))
+        ok = torch.nonzero(ok)[:, 0]
+        u, v, z, cos = u[ok], v[ok], z[ok], cos[ok]
+        s = min(f['sharpness'] / ref, 2.0) ** 2 * cos / z.clamp(min=0.5)
         img = torch.tensor(rec.decode_photo(f['jpeg']), device='cuda').permute(2, 0, 1)[None]
         grid = torch.stack([(u + 0.5) / w * 2 - 1, (v + 0.5) / h * 2 - 1], 1)[None, None]
         c = F.grid_sample(img.float() / 255, grid, align_corners=False)[0, :, 0].T
-        low, slot = score.min(1)
-        put = torch.nonzero(s > low)[:, 0]
-        score[put, slot[put]] = s[put]
-        color[put, slot[put]] = c[put]
-        source[put, slot[put]] = i
+        at, s, c = torch.from_numpy(some)[ok.cpu()], s.cpu(), c.cpu()
+        low, slot = score[at].min(1)
+        put = s > low
+        at, slot = at[put], slot[put]
+        score[at, slot] = s[put]
+        color[at, slot] = c[put]
+        source[at, slot] = i
     # the camera's auto exposure differs per photo: one brightness per photo that makes them agree
     # where they overlap
-    gain = torch.ones(len(photos), device='cuda')
+    gain = torch.ones(len(photos))
     seen = score > 0
     weight = (score / score.max(1, keepdim=True).values.clamp(min=1e-9)) ** 3 * seen
     grey = color.mean(-1)
-    usable = seen & (grey > 0.04) & (grey < 0.95)
+    usable = torch.nonzero((seen & (grey > 0.04) & (grey < 0.95)).flatten())[:, 0]
+    photo = source.flatten()[usable].long()
+    usable = usable[torch.argsort(photo)]           # by photo, to look at each photo's points only
+    ends = torch.bincount(photo, minlength=len(photos)).cumsum(0).tolist()
     for _ in range(20):
-        mean = (grey * gain[source] * weight).sum(1) / weight.sum(1).clamp(min=1e-9)
-        ratio = mean[:, None] / grey.clamp(min=0.01)
-        for i in range(len(photos)):
-            m = usable & (source == i)
-            if m.sum() > 200:
-                gain[i] = ratio[m].median().clamp(0.4, 2.5)
+        mean = (grey * gain[source.long()] * weight).sum(1) / weight.sum(1).clamp(min=1e-9)
+        ratio = (mean[:, None] / grey.clamp(min=0.01)).flatten()[usable]
+        for i, (a, b) in enumerate(zip([0, *ends], ends)):
+            if b - a > 200:
+                gain[i] = ratio[a:b].median().clamp(0.4, 2.5)
         gain /= gain.median()
-    rgb = (color * gain[source][..., None] * weight[..., None]).sum(1)
+    rgb = (color * gain[source.long()][..., None] * weight[..., None]).sum(1)
     rgb = (rgb / weight.sum(1).clamp(min=1e-9)[:, None]).clamp(0, 1)
-    return rgb.cpu().numpy(), seen.any(1).cpu().numpy()
+    return rgb.numpy(), seen.any(1).numpy()
 
 
 def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 800, h: int = 450):
@@ -191,20 +328,20 @@ def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 8
 
 
 def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
-          max_speed_deg: float = 45.0, max_photos: int = 500) -> Dict:
+          max_speed_deg: float = 45.0) -> Dict:
     t0 = time.time()
-    rec = Recording(bag, max_photos=max_photos)
+    rec = open_recording(bag)
     nodes, poses, loops = camera_path(rec)
     use = [i for i, n in enumerate(nodes) if n['speed'] <= max_speed_deg]
     LOG.info('%d of %d depth images used (the others: robot turned faster than %.0f deg/s)',
              len(use), len(nodes), max_speed_deg)
-    mapper = fuse(rec, [nodes[i] for i in use], poses[use], voxel, max_depth)
+    world = fuse(rec, [nodes[i] for i in use], poses[use], voxel, max_depth)
 
     # The outer layer of NVBLOX's voxels: at most one voxel under the surface, measured straight
     # down (NVBLOX's own distance runs along the camera ray, so flat floors would get holes)
-    surface, normal = surface_points(mapper, 0.6 * voxel, poses[:, :3, 3])
-    p = surface_voxels(mapper, voxel)
-    dist, j = cKDTree(surface).query(p, distance_upper_bound=2.5 * voxel)
+    surface, normal = surface_points(world, 0.6 * voxel, poses[:, :3, 3])
+    p = surface_voxels(world)
+    dist, j = cKDTree(surface).query(p, distance_upper_bound=2.5 * voxel, workers=-1)
     ok = np.isfinite(dist)
     p, j = p[ok], j[ok]
     n = normal[j]
@@ -216,11 +353,12 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
 
     photos = posed_photos(rec, nodes, poses)
     # looked up on the surface itself, or the floor would hide its own dots
-    rgb, seen = colorize(rec, photos, mapper, p - height[:, None] * n, n)
+    rgb, seen = colorize(rec, photos, world, p - height[:, None] * n, n)
     if not seen.any():
         raise RuntimeError('No photo sees the scanned surface')
     # dots without a photo take the colour of the next dot, if there is one close by
-    dist, j = cKDTree(p[seen]).query(p, distance_upper_bound=max(0.08, 2 * voxel))
+    dist, j = cKDTree(p[seen]).query(p, distance_upper_bound=max(0.08, 2 * voxel),
+                                    workers=-1)
     ok = np.isfinite(dist)
     p, rgb = p[ok].astype(np.float32), rgb[seen][j[ok]]
 
@@ -230,7 +368,7 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
          for n, T in zip(nodes, poses)]))
-    save_path(out / 'path.json', nodes, poses, loops)
+    save_path(out / 'path.json', nodes, poses, loops, parts_of(rec))
     LOG.info('%d dots, %.0f mm apart, %.1f min', len(p), 1000 * voxel, (time.time() - t0) / 60)
     return {'points': p, 'cameras': [f['T'] for f in photos], 'frame': rec.fixed, 'loops': loops,
             'depth_images': len(use), 'minutes': (time.time() - t0) / 60}

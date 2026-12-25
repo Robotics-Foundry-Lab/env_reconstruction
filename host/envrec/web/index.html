@@ -14,6 +14,7 @@
   <header class="top">
     <h1>Environment Reconstruction</h1>
     <label>Recording <select id="recording"></select></label>
+    <button type="button" class="btn" id="merge-open" title="Build one model from several recordings of the same place">Merge scans…</button>
     <form id="robot"><label>Robot <input name="address" placeholder="192.168.0.15:8080" autocomplete="off" spellcheck="false"></label>
       <button class="btn">Connect</button><span id="robot-state" role="status"></span></form>
   </header>
@@ -78,6 +79,15 @@
       </div>
     </aside>
   </main>
+  <dialog class="merge" id="merge" aria-labelledby="merge-title">
+    <form method="dialog">
+      <h2 id="merge-title">Merge scans</h2>
+      <p class="hint">Choose recordings of the same place, or of places that overlap. How they fit together is found from their photos and surfaces. The recordings themselves stay as they are.</p>
+      <ul></ul>
+      <p role="alert"></p>
+      <footer><button type="button" class="btn" data-close>Cancel</button><button class="btn primary" value="ok">Find the match</button></footer>
+    </form>
+  </dialog>
   <dialog class="photo" id="photo" aria-label="Photo of the object">
     <div class="scans-photo-view"></div>
     <footer><p></p><button type="button" class="btn" data-step="-1" aria-label="Previous photo">‹</button><button type="button" class="btn" data-step="1" aria-label="Next photo">›</button><button type="button" class="btn" data-close>Close</button></footer>

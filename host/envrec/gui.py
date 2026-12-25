@@ -8,6 +8,7 @@ There is no login. It listens on this PC only, unless --host says otherwise, and
 open in the same browser can't use it: see Handler.allowed().
 """
 
+import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -28,13 +29,13 @@ from .robot import Robot
 
 LOG = logging.getLogger('envrec.gui')
 WEB = Path(__file__).with_name('web')
-STEPS = ('download', 'path', 'cloud', 'objects', 'upload')
+STEPS = ('download', 'match', 'path', 'cloud', 'objects', 'upload')
 RECORDING = re.compile(r'[0-9A-Za-z][0-9A-Za-z_.-]{0,80}')
 ADDRESS = re.compile(r'[0-9A-Za-z][0-9A-Za-z.-]*(:[0-9]{1,5})?')
 NAME = re.compile(r'[0-9A-Za-z][0-9A-Za-z _.()-]{0,59}')      # what the robot accepts
 MODEL_FILE = re.compile(r'(cloud\.ply|meta\.json|path\.json|scene\.json|points\.bin|preview\.jpg'
                         r'|photo_[0-9]{4}\.jpg|found/(scene\.json|points\.bin))')
-STEP_FILE = re.compile(r'steps/(steps\.jsonl|photo_[0-9]{4}\.jpg)')
+STEP_FILE = re.compile(r'steps/(steps\.jsonl|photo_[0-9]{4}\.jpg)|match\.ply|match_[0-9]{1,4}\.jpg')
 TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
          '.json': 'application/json', '.jpg': 'image/jpeg', '.woff2': 'font/woff2'}
 
@@ -183,6 +184,9 @@ class Gui:
             uploaded['changed'] = any(f.stat().st_mtime > uploaded['time'] for f in files)
         except (OSError, ValueError):
             pass
+        merged = self.merged(folder)
+        if merged:
+            done['download'] = done['match'] = (folder / 'match.ply').exists() and bool(merged['matches'])
         done['upload'] = bool(uploaded) and not uploaded['changed']
         edits = scene.read_edits(model)
         bag = folder / 'bag'
@@ -192,18 +196,57 @@ class Gui:
         return {'id': folder.name, 'started': info.get('started'), 'done': done, 'uploaded': uploaded,
                 'edits': edits if done['objects'] else None,
                 'size': sum(f.stat().st_size for f in bag.iterdir()) if bag.is_dir() else 0,
-                'name': meta.get('name') or model_name(folder.name),
+                'merged': merged,
+                'name': meta.get('name') or model_name(folder.name, folder),
                 'meta': {k: meta.get(k) for k in ('points', 'voxel', 'max_depth', 'images',
                                                   'depth_images', 'poses', 'build_minutes')},
                 'edited': original.parent != model,     # found/ has what the analysis found
                 # changes when there is something new to load
                 'version': {k: f.stat().st_mtime if f.exists() else 0 for k, f in (
-                    ('path', model / 'path.json'), ('cloud', model / 'cloud.ply'), ('objects', original))}}
+                    ('match', folder / 'match.ply'), ('path', model / 'path.json'), ('cloud', model / 'cloud.ply'), ('objects', original))}}
+
+    @staticmethod
+    def merged(folder: Path) -> Optional[Dict]:
+        """What merge.json says, without the thousands of poses."""
+        try:
+            data = json.loads((folder / 'merge.json').read_text())
+            return {'sources': data['sources'], 'left_out': data.get('left_out') or [],
+                    'matches': data.get('matches') or [],
+                    'recordings': [{'id': r['id'], 'color': r['color']} for r in data.get('recordings') or []]}
+        except (OSError, ValueError, KeyError):
+            return None
+
+    def merge(self, order: Dict) -> str:
+        """A new entry for these recordings, and the search for how they fit together."""
+        ids = order.get('recordings')
+        if not isinstance(ids, list) or not 2 <= len(set(map(str, ids))) <= 8:
+            raise Refused(400, 'Choose 2 to 8 recordings')
+        for rec in ids:
+            folder = self.work / matching(RECORDING, rec, 'recording')
+            if not (folder / 'bag' / 'metadata.yaml').exists():
+                raise Refused(400, f'{rec} is not on this PC: download it first')
+        if self.jobs.busy():
+            raise Refused(409, 'Another step is still running')
+        folder = self.work / f'merged_{datetime.datetime.now():%Y%m%d-%H%M%S}'
+        folder.mkdir()
+        (folder / 'merge.json').write_text(json.dumps({'sources': sorted(set(ids))}))
+        self.run({'recording': folder.name, 'steps': ['match']})
+        return folder.name
+
+    def unmerge(self, rec: str):
+        """Removes a merged model. Only those: they can be made again from their recordings."""
+        folder = self.work / matching(RECORDING, rec, 'recording')
+        if folder.is_symlink() or not (folder / 'merge.json').is_file() or (folder / 'bag').exists():
+            raise Refused(400, 'Only merged scans can be removed here')
+        if self.jobs.busy(rec):
+            raise Refused(409, 'Wait until the running step has finished')
+        shutil.rmtree(folder)
 
     def state(self, ask_robot: bool = True) -> Dict:
         found = {}
         for folder in self.work.iterdir():
-            if RECORDING.fullmatch(folder.name) and (folder / 'bag').is_dir():
+            if RECORDING.fullmatch(folder.name) and (
+                    (folder / 'bag').is_dir() or (folder / 'merge.json').exists()):
                 found[folder.name] = self.local(folder)
         address, error = self.robot, None
         if address and ask_robot:
@@ -238,6 +281,11 @@ class Gui:
                 if not self.robot:
                     raise Refused(400, 'Enter the address of the robot first')
                 commands[step] = [step, f'--robot={self.robot}', this, *(named if step == 'upload' else [])]
+            elif step == 'match':
+                merged = self.merged(self.work / rec)
+                if not merged:
+                    raise Refused(400, 'This is a single recording')
+                commands[step] = ['merge', this, f'--recordings={",".join(merged["sources"])}']
             elif step == 'path':
                 commands[step] = ['path', this]
             elif step == 'cloud':
@@ -355,6 +403,10 @@ class Handler(BaseHTTPRequestHandler):
         if write:
             if parts == ['api', 'run']:
                 self.gui.run(body)
+            elif parts == ['api', 'merge']:
+                return self.answer(json.dumps({'recording': self.gui.merge(body)}).encode())
+            elif len(parts) == 3 and parts[:2] == ['api', 'unmerge']:
+                self.gui.unmerge(parts[2])
             elif parts == ['api', 'cancel']:
                 self.gui.jobs.cancel()
             elif parts == ['api', 'robot']:

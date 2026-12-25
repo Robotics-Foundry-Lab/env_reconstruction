@@ -29,16 +29,24 @@ const STEPS = [
   { id: 'check', needs: 'objects', title: 'Check objects' },
   { id: 'upload', job: 'upload', needs: 'cloud', title: 'Upload', run: 'Upload to the robot' },
 ];
+// A merged scan has no recording of its own, but the match of several
+const MERGED = [
+  { id: 'match', job: 'match', title: 'Match the scans', run: 'Find the match' },
+  ...STEPS.filter((s) => s.id !== 'download').map((s) => (s.needs === 'download' ? { ...s, needs: 'match' } : s)),
+];
+const steps = () => (current()?.merged ? MERGED : STEPS);
+const titleOf = (job) => [...STEPS, MERGED[0]].find((s) => s.job === job)?.title;
 // What the 3D view shows when a step is opened; it can be changed there
 const LOOKS = {
   download: { cloud: true, color: 'photo', boxes: false, paths: [] },
+  match: { cloud: true, color: 'photo', boxes: false, paths: [] },
   path: { cloud: false, color: 'photo', boxes: false, paths: ['smooth', 'live', 'odom'] },
   cloud: { cloud: true, color: 'photo', boxes: false, paths: ['smooth'] },
   objects: { cloud: true, color: 'parts', boxes: false, paths: [] },
   check: { cloud: true, color: 'photo', boxes: true, paths: [] },
   upload: { cloud: true, color: 'photo', boxes: true, paths: [] },
 };
-const RUN_ALL = ['download', 'path', 'cloud', 'objects'];
+const runAll = () => [current()?.merged ? 'match' : 'download', 'path', 'cloud', 'objects'];
 
 const state = {
   recordings: [], robot: '', rec: null, step: 'download', look: { ...LOOKS.download },
@@ -79,10 +87,13 @@ const fileUrl = (name) => `files/${encodeURIComponent(state.rec)}/${name}`;
 const busy = () => state.job.step != null;
 const busyHere = () => busy() && state.job.recording === state.rec;
 
+let asking = 0; // the newest question: an older answer may come later, without a scan made since
 async function refresh() {
+  const mine = ++asking;
   // first what is on this PC: the robot may take seconds, or be switched off
   if (!state.recordings.length) take(await (await ask('api/state?local')).json(), false);
-  take(await (await ask('api/state')).json(), true);
+  const data = await (await ask('api/state')).json();
+  if (mine === asking) take(data, true);
 }
 
 function take(data, asked) {
@@ -115,18 +126,20 @@ function choose(id) {
   state.options.name = null;
   message('');
   viewer?.setCloud(null);
+  viewer?.setMatch(null);
   viewer?.setPaths(null);
   viewer?.setObjects([]);
   history.replaceState(null, '', `#${encodeURIComponent(id)}`);
   const { done } = current();
-  open(done.objects ? 'check' : done.cloud ? 'cloud' : done.path ? 'path' : 'download');
+  open(done.objects ? 'check' : done.cloud ? 'cloud' : done.path ? 'path' : steps()[0].id);
 }
 
 function renderRecordings() {
   const select = $('#recording');
   select.replaceChildren(...state.recordings.map((r) => {
     const where = !r.done.download ? 'on the robot' : r.on_robot ? 'here and on the robot' : 'on this PC';
-    const option = el('option', '', `${r.id} (${where})`);
+    const what = r.merged && r.merged.sources.map((s) => s.split('_')[0]).join(' + ');
+    const option = el('option', '', what ? `Merged ${what} (${r.id.slice(7)})` : `${r.id} (${where})`);
     option.value = r.id;
     return option;
   }));
@@ -152,6 +165,17 @@ async function load() {
       viewer?.setPaths(path);
       if (state.step === 'path') viewer?.resetView();
     }
+    if (done.match && state.loaded.match !== version.match && !(busyHere() && state.job.step === 'match')) {
+      const cloud = await (await ask(fileUrl('match.ply'))).arrayBuffer();
+      if (!same()) return;
+      state.loaded.match = version.match;
+      viewer?.setMatch(new Uint8Array(cloud));
+      setupHeights();
+      if (state.step === 'match') {
+        renderView();
+        viewer?.resetView();
+      }
+    }
     // while a step writes these files they may not fit together
     const step = busyHere() && state.job.step;
     if (step === 'objects') done.objects = false;
@@ -175,7 +199,7 @@ async function load() {
       viewer?.setCloud(new Uint8Array(cloud), points && new Uint8Array(points));
       setupHeights();
       applyEdits();
-      if (first) viewer?.resetView();
+      if (first && state.step !== 'match') viewer?.resetView();
     }
     if (done.objects && !state.finds.length) await loadFinds();
   } catch (err) {
@@ -224,6 +248,7 @@ function stepFact({ id }, how) {
   const objects = kept().length;
   switch (id) {
     case 'download': return rec.done.download ? `On this PC · ${gigabytes(rec.size)}` : rec.on_robot ? `On the robot · ${gigabytes(rec.size)}` : 'Not here';
+    case 'match': return rec.done.match ? `${rec.merged.recordings.length} of ${rec.merged.sources.length} scans fit together` : `${rec.merged.sources.length} scans`;
     case 'path': return rec.done.path ? (state.path ? `${state.path.length.toFixed(1)} m` : 'Done') : rec.done.cloud ? 'Compute it again to see it' : 'Join odometry and loop closures';
     case 'cloud': return rec.done.cloud ? `${(rec.meta.points / 1e6).toFixed(2)} M dots, ${cm(rec.meta.voxel)} apart` : 'Fuse the depth images';
     case 'objects': return rec.done.objects ? `${state.scene?.objects.length ?? ''} objects, ${state.scene?.walls.length ?? ''} walls` : 'Floor, walls, objects';
@@ -257,6 +282,42 @@ function stepBody({ id }) {
   const say = (text) => el('p', '', text);
   switch (id) {
     case 'download': return [facts([['Started', rec.started?.replace('T', ' ')], ['Length', rec.duration && `${Math.round(rec.duration)} s`], ['Size', gigabytes(rec.size)]])];
+    case 'match': {
+      const { recordings, sources, left_out: left, matches } = rec.merged;
+      const list = el('ul', 'parts');
+      for (const id of sources) {
+        const part = recordings.find((r) => r.id === id);
+        const li = el('li');
+        li.dataset.out = String(left.includes(id));
+        if (part) {
+          const chip = el('i');
+          chip.style.setProperty('--part', `rgb(${part.color.map((c) => Math.round(255 * c)).join(' ')})`);
+          li.append(chip);
+        }
+        li.append(el('span', '', left.includes(id) ? `${id}: matches none of the others, left out` : id));
+        list.append(li);
+      }
+      const pairs = el('div', 'matches');
+      for (const m of matches) {
+        const box = el('div');
+        const names = [m.a, m.b].map((s) => s.split('_')[0]).join(' and ');
+        box.append(el('span', '', `${names}: ${percent(m.agree)} the same where they overlap, ${m.by === 'photos' ? `${m.pairs} matching pairs of photos` : 'matched by the shape of the walls'}`));
+        if (m.picture) {
+          const link = el('a');
+          Object.assign(link, { href: `${fileUrl(m.picture)}?${rec.version.match}`, target: '_blank', rel: 'noopener', title: 'Open the picture' });
+          const img = el('img');
+          Object.assign(img, { src: link.href, alt: `Details found in photos of both ${names}` });
+          link.append(img);
+          box.append(link);
+        }
+        pairs.append(box);
+      }
+      const gone = el('button', 'btn sm danger', 'Remove this merge');
+      gone.type = 'button';
+      gone.disabled = busyHere();
+      gone.addEventListener('click', removeMerge);
+      return [say(rec.done.match ? 'Each scan has its own colour. Where they fit, walls and furniture lie on top of each other.' : 'Looks for the same details in the photos of the scans, then moves their surfaces onto each other.'), list, pairs, gone];
+    }
     case 'path': return [say('The live path jumps when the SLAM closes a loop. The corrected path applies every loop closure to the past, without jumps.'),
       ...(state.path ? [facts([['Way', `${state.path.length.toFixed(1)} m in ${Math.round(state.path.seconds)} s`], ['Loops closed', state.path.loops ? 'Yes' : 'No SLAM data recorded'],
         ['Jumps over 2 cm in the live path', state.path.jumps], ['Corrected by, median', cm(state.path.moved.median)], ['Corrected by, at most', cm(state.path.moved.max)]])] : [])];
@@ -285,7 +346,7 @@ function render() {
   // don't replace a field while someone types in it
   if (!(focus && focus.matches('input'))) {
     const at = focus && [...$('#steps').querySelectorAll('button')].indexOf(focus);
-    $('#steps').replaceChildren(...STEPS.map((step, i) => {
+    $('#steps').replaceChildren(...steps().map((step, i) => {
       const how = stepState(step);
       const li = el('li', 'step');
       li.dataset.state = how;
@@ -314,11 +375,13 @@ function render() {
     }));
     if (at >= 0) $('#steps').querySelectorAll('button')[at]?.focus();
   }
-  const missing = rec ? RUN_ALL.filter((s) => !rec.done[s]) : [];
+  const all = runAll();
+  const missing = rec ? all.filter((s) => !rec.done[s]) : [];
   $('#run-all').hidden = busy() || !missing.length;
-  $('#run-all').textContent = missing.length === RUN_ALL.length ? 'Run all steps' : `Run the ${missing.length > 1 ? `${missing.length} missing steps` : 'missing step'}`;
+  $('#run-all').textContent = missing.length === all.length ? 'Run all steps' : `Run the ${missing.length > 1 ? `${missing.length} missing steps` : 'missing step'}`;
   $('#run-all').disabled = missing.includes('download') && !rec?.on_robot;
   $('#cancel').hidden = !busy();
+  $('#merge-open').disabled = busy();
   renderView();
   renderObjects();
 }
@@ -328,6 +391,7 @@ function open(id) {
     state.look = { ...LOOKS[id], paths: [...LOOKS[id].paths] };
     if (id === 'objects') state.findView = 'photos';
   }
+  const was = state.step;
   state.opened = true;
   state.step = id;
   if (!['check', 'upload'].includes(id) && state.selected != null) {
@@ -336,13 +400,67 @@ function open(id) {
     showPhotos();
   }
   render();
-  if (id === 'path') viewer?.resetView();
+  if (id === 'path' || was === 'match' || id === 'match') viewer?.resetView();
+}
+
+// ------------------------------------------------------------------------------ merging scans
+
+function chooseMerge() {
+  const dialog = $('#merge');
+  $('[role="alert"]', dialog).textContent = '';
+  const here = current()?.merged ? current().merged.sources : [state.rec];
+  $('ul', dialog).replaceChildren(...state.recordings.filter((r) => !r.merged).map((r) => {
+    const li = el('li');
+    const label = el('label');
+    const box = el('input');
+    Object.assign(box, { type: 'checkbox', value: r.id, disabled: !r.done.download, checked: r.done.download && here.includes(r.id) });
+    li.dataset.off = String(!r.done.download);
+    label.append(box, el('span', '', r.id), el('small', '', r.done.download ? gigabytes(r.size) : 'Download it first'));
+    li.append(label);
+    return li;
+  }));
+  dialog.showModal();
+}
+
+async function startMerge(e) {
+  e.preventDefault();
+  const dialog = $('#merge');
+  const recordings = [...dialog.querySelectorAll('input:checked')].map((box) => box.value);
+  try {
+    if (recordings.length < 2) throw new Error('Choose at least two recordings.');
+    const { recording } = await (await ask('api/merge', { recordings })).json();
+    dialog.close();
+    asking += 1;
+    take(await (await ask('api/state?local')).json(), false); // without waiting for the robot
+    state.guessed = false;
+    choose(recording);
+    renderRecordings();
+    showPhotos();
+    renderFinds();
+    state.follow = true;
+    await poll();
+  } catch (err) {
+    $('[role="alert"]', dialog).textContent = err.message;
+  }
+}
+
+async function removeMerge() {
+  if (!confirm('Remove this merged scan from this PC, with its point cloud and objects? The recordings stay.')) return;
+  try {
+    await ask(`api/unmerge/${encodeURIComponent(state.rec)}`, {});
+    state.rec = null;
+    asking += 1;
+    take(await (await ask('api/state?local')).json(), false);
+    await refresh();
+  } catch (err) {
+    message(err.message);
+  }
 }
 
 async function run(steps) {
   const rec = current();
   const edits = state.deleted.length + Object.keys(state.names).length;
-  if ((steps.includes('cloud') || steps.includes('objects')) && rec.done.objects) {
+  if (steps.some((s) => ['match', 'cloud', 'objects'].includes(s)) && rec.done.objects) {
     const lost = edits ? `your ${edits} changes to the objects` : steps.includes('objects') ? null : 'the objects that were found';
     if (lost && !confirm(`This removes ${lost}. Continue?`)) return;
   }
@@ -399,7 +517,7 @@ async function askJob() {
     if (data.step === 'objects' && busyHere()) await loadFinds();
     if (moved) {
       if (data.failed) {
-        message(data.canceled ? '' : `“${STEPS.find((s) => s.job === data.failed).title}” failed: ${reason(lines)}`);
+        message(data.canceled ? '' : `“${titleOf(data.failed)}” failed: ${reason(lines)}`);
         if (!data.canceled) $('#log').open = true;
       }
       if (data.recording === state.rec && state.follow) {
@@ -426,9 +544,9 @@ function renderLog() {
   const end = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 30;
   pre.textContent = state.job.lines.join('\n');
   if (end) pre.scrollTop = pre.scrollHeight;
-  const step = STEPS.find((s) => s.job === state.job.step);
+  const step = titleOf(state.job.step);
   const { value, text } = progress();
-  $('#log-title').textContent = step ? `${step.title}: ${text || state.job.lines.at(-1)?.replace(/^\S+ INFO /, '').slice(0, 110) || 'starting…'}` : 'Log';
+  $('#log-title').textContent = step ? `${step}: ${text || state.job.lines.at(-1)?.replace(/^\S+ INFO /, '').slice(0, 110) || 'starting…'}` : 'Log';
   const bar = $('#progress');
   bar.hidden = !step;
   if (value == null) bar.removeAttribute('value');
@@ -438,8 +556,9 @@ function renderLog() {
 // ------------------------------------------------------------------------------ 3D view
 
 function setupHeights() {
-  const box = viewer?.cloud?.box;
-  if (!box) return;
+  const boxes = [viewer?.cloud, viewer?.match].filter(Boolean).map((c) => c.box);
+  if (!boxes.length) return;
+  const box = boxes.reduce((all, b) => all.union(b), boxes[0].clone());
   Object.assign($('#above'), { min: box.min.z + 0.1, max: box.max.z + 0.05 });
   $('#above').value = $('#above').max;
   viewer.setHeights(0, box.max.z);
@@ -458,7 +577,8 @@ function renderView() {
   $('#names').hidden = !finding;
   if (finding) $('#side').dataset.folded = 'false';
   $('#objects').hidden = finding;
-  const cloud = viewer?.cloud;
+  const matching = step === 'match';
+  const cloud = matching ? viewer?.match : viewer?.cloud;
   $('#paths').hidden = !state.path;
   for (const label of document.querySelectorAll('[data-need]')) label.hidden = { cloud: !cloud, dots: !cloud || !look.cloud, objects: !state.scene }[label.dataset.need];
   for (const box of document.querySelectorAll('[data-path]')) box.checked = look.paths.includes(box.dataset.path);
@@ -466,24 +586,26 @@ function renderView() {
   $('#show-boxes').checked = look.boxes;
   for (const b of $('#color').children) {
     b.setAttribute('aria-pressed', String(b.dataset.color === look.color));
-    b.disabled = b.dataset.color === 'parts' && !state.scene;
+    b.disabled = b.dataset.color === 'parts' && (!state.scene || matching);
+    if (b.dataset.color === 'photo') b.textContent = matching ? 'Scans' : 'Photo';
   }
   let empty = '';
   if (!viewer) empty = 'The 3D view needs WebGL: turn on hardware acceleration in the browser settings.';
   else if (!rec) empty = 'Enter the address of the robot at the top to see its recordings.';
   else if (step === 'path' && !state.path) empty = rec.done.download ? 'The camera path is not computed yet.' : 'Download the recording first.';
+  else if (matching && !cloud) empty = busyHere() ? 'Comparing the scans…' : rec.done.match ? 'Loading…' : 'The scans are not matched yet.';
   else if (step !== 'path' && !cloud) empty = rec.done.cloud ? 'Loading…' : 'There is no point cloud yet.';
   $('#empty').hidden = !empty;
   $('#empty p').textContent = empty;
   if (!viewer) return;
-  viewer.shown = { cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
+  viewer.shown = { match: matching, cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
   viewer.kept = isSure;
   if (!cloud) return;
   const above = $('#above');
   const off = Number(above.value) >= Number(above.max) - 0.06;
   $('#above-value').textContent = off ? 'Off' : `${Number(above.value).toFixed(2)} m`;
   cloud.setClip(-1e9, off ? 1e9 : Number(above.value));
-  cloud.size = (rec.meta.voxel || 0.02) * Number($('#size').value);
+  cloud.size = (matching ? 0.035 : rec.meta.voxel || 0.02) * Number($('#size').value);
   cloud.mode = look.color === 'parts' && !state.scene ? 'photo' : look.color;
 }
 
@@ -797,7 +919,10 @@ $('#robot').addEventListener('submit', async (e) => {
     message(err.message);
   }
 });
-$('#run-all').addEventListener('click', () => run(RUN_ALL.filter((s) => !current().done[s])));
+$('#run-all').addEventListener('click', () => run(runAll().filter((s) => !current().done[s])));
+$('#merge-open').addEventListener('click', chooseMerge);
+$('#merge form').addEventListener('submit', startMerge);
+$('#merge [data-close]').addEventListener('click', () => $('#merge').close());
 $('#cancel').addEventListener('click', () => ask('api/cancel', {}).then(poll).catch((err) => message(err.message)));
 for (const [kind, color] of Object.entries(PATH_COLORS)) $(`[data-path="${kind}"] + i`).style.setProperty('--line', color);
 for (const box of document.querySelectorAll('[data-path]')) {
@@ -834,7 +959,7 @@ $('#photo').addEventListener('keydown', (e) => {
 if (viewer) viewer.onPick = (segment) => { if (['check', 'upload'].includes(state.step)) select(segment); };
 
 window.addEventListener('keydown', (e) => {
-  if ($('#photo').open || $('#objects').hidden || $('#side').hidden || e.target.matches?.('input:not([type="checkbox"]):not([type="range"]), select')) return;
+  if ($('#photo').open || $('#merge').open || $('#objects').hidden || $('#side').hidden || e.target.matches?.('input:not([type="checkbox"]):not([type="range"]), select')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.target.matches?.('input[type="range"]')) return;
   const shown = groupObjects(kept().filter(isSure)).flatMap((g) => g.objects); // as listed

@@ -31,13 +31,14 @@ from scipy.ndimage import label as label_cells
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from .bagdata import Recording
-from .geometry import invert
-from .path import camera_path, posed_photos
+from .bagdata import open_recording
+from .geometry import invert, Near, visited
+from .path import camera_path, parts_of, posed_photos
 
 LOG = logging.getLogger('envrec.scene')
 
 OTHER, FLOOR, WALL, CEILING, FIRST_OBJECT = 0, 1, 2, 3, 10
+OBJECT_PHOTOS = 15              # searched for objects per 2 m x 2 m that the camera was in, at least 200
 VIEWS = 3                       # photos per object for the web UI
 VIEW_ANGLES = (30, 20, 10)      # deg: they look from directions this far apart, the first that gives enough
 SURE_FIND = 0.6    # score from which the detector's word counts more than an unsure other name
@@ -70,33 +71,36 @@ def read_cloud(path: Path) -> Tuple[np.ndarray, np.ndarray]:
 
 def normals(p: np.ndarray, eyes: np.ndarray, k: int = 20) -> np.ndarray:
     """Surface direction at every dot, towards the closest camera."""
-    _, j = cKDTree(p).query(p, k=min(k, len(p)), workers=-1)
-    q = p[j] - p[j].mean(1, keepdims=True)
-    _, vec = np.linalg.eigh(np.einsum('nki,nkj->nij', q, q))
-    n = vec[:, :, 0]
-    to_eye = eyes[cKDTree(eyes).query(p)[1]] - p
+    tree, n = cKDTree(p), np.empty_like(p)
+    for a in range(0, len(p), 500000):          # in parts, a building needs too much memory at once
+        _, j = tree.query(p[a:a + 500000], k=min(k, len(p)), workers=-1)
+        q = p[j] - p[j].mean(1, keepdims=True)
+        _, vec = np.linalg.eigh(np.einsum('nki,nkj->nij', q, q))
+        n[a:a + 500000] = vec[:, :, 0]
+    to_eye = eyes[cKDTree(eyes).query(p, workers=-1)[1]] - p
     return n * np.where(np.einsum('ij,ij->i', n, to_eye) < 0, -1, 1)[:, None]
 
 
 class View:
-    """The cloud as one camera sees it: pixel and distance of every dot, and which are hidden."""
+    """The cloud as one camera sees it: which dots are not hidden, and pixel and distance of these."""
 
-    def __init__(self, p: np.ndarray, T: np.ndarray, K: np.ndarray, size, voxel: float,
+    def __init__(self, p: np.ndarray, near: Near, T: np.ndarray, K: np.ndarray, size, voxel: float,
                  scale: int = 4, max_depth: float = 6.0):
         W = invert(T)
-        q = p @ W[:3, :3].T + W[:3, 3]
-        self.z = q[:, 2]
-        z = np.maximum(self.z, 1e-3)
-        self.u = q[:, 0] / z * K[0, 0] + K[0, 2]
-        self.v = q[:, 1] / z * K[1, 1] + K[1, 2]
+        corner = np.maximum(K[:2, 2], np.array(size) - K[:2, 2]) / K[[0, 1], [0, 1]]
+        around = near(T[:3, 3], max_depth * np.sqrt(1 + corner @ corner) + 0.1)
+        q = p[around] @ W[:3, :3].T + W[:3, 3]
+        z = np.maximum(q[:, 2], 1e-3)
+        u = q[:, 0] / z * K[0, 0] + K[0, 2]
+        v = q[:, 1] / z * K[1, 1] + K[1, 2]
         self.focal, (w, h) = K[0, 0], size
-        inside = ((self.z > 0.15) & (self.z < max_depth) & (self.u >= 0) & (self.u < w - 1)
-                  & (self.v >= 0) & (self.v < h - 1))
+        inside = ((q[:, 2] > 0.15) & (z < max_depth) & (u >= 0) & (u < w - 1)
+                  & (v >= 0) & (v < h - 1))
         i = np.nonzero(inside)[0]
-        i = i[np.argsort(-self.z[i])]        # the nearest is written last
+        i = i[np.argsort(-z[i])]             # the nearest is written last
         gw, gh = w // scale + 1, h // scale + 1
-        near = np.full((gh, gw), np.inf)
-        gu, gv = self.u[i] / scale, self.v[i] / scale
+        front = np.full((gh, gw), np.inf)
+        gu, gv = u[i] / scale, v[i] / scale
         # each dot covers its size on the picture, or things behind would shine through the gaps
         r = np.clip(np.ceil(0.75 * voxel * K[0, 0] / scale / z[i] - 0.5), 0, 8).astype(int)
         for radius in np.unique(r):
@@ -109,10 +113,17 @@ class View:
                     now = np.full((gh, gw), np.inf)
                     now[b, a] = z[i][sel]
                     layer = np.minimum(layer, now)
-            near = np.minimum(near, layer)
-        margin = 2.0 * voxel + 0.015 * self.z[i]
-        ok = self.z[i] <= near[gv.astype(int), gu.astype(int)] + margin
-        self.index = np.sort(i[ok])          # the dots this camera sees
+            front = np.minimum(front, layer)
+        margin = 2.0 * voxel + 0.015 * z[i]
+        ok = z[i] <= front[gv.astype(int), gu.astype(int)] + margin
+        i = np.sort(i[ok])
+        self.index = around[i].astype(np.int32)     # the dots this camera sees
+        self.u, self.v, self.z = u[i], v[i], z[i]   # of these
+
+    def only(self, use: np.ndarray) -> 'View':
+        out = copy.copy(self)
+        out.index, out.u, out.v, out.z = self.index[use], self.u[use], self.v[use], self.z[use]
+        return out
 
 
 def pieces(p: np.ndarray, reach: float) -> np.ndarray:
@@ -147,21 +158,20 @@ def box_masks(found: List[Dict]) -> List[Dict]:
 
 def lift(p: np.ndarray, view: View, mask: np.ndarray, voxel: float) -> np.ndarray:
     """Dots under a mask. Its edge often covers a bit of what is behind: that is a piece of its own."""
-    i = view.index
-    i = i[mask[view.v[i].astype(int), view.u[i].astype(int)]]
-    if len(i) < 15:
-        return i[:0]
+    view = view.only(mask[view.v.astype(int), view.u.astype(int)])
+    if len(view.index) < 15:
+        return view.index[:0]
     # What a mask runs into behind the thing: nothing is much deeper than it looks wide or high
-    near = np.percentile(view.z[i], 10)
-    looks = max(np.ptp(np.percentile(view.u[i], [2, 98])), np.ptp(np.percentile(view.v[i], [2, 98])))
-    i = i[view.z[i] < near + 0.3 + 1.5 * looks * near / view.focal]
-    piece = pieces(p[i], 3.5 * voxel)
+    near = np.percentile(view.z, 10)
+    looks = max(np.ptp(np.percentile(view.u, [2, 98])), np.ptp(np.percentile(view.v, [2, 98])))
+    view = view.only(view.z < near + 0.3 + 1.5 * looks * near / view.focal)
+    piece = pieces(p[view.index], 3.5 * voxel)
     count = np.bincount(piece)
-    depth = np.array([np.median(view.z[i[piece == k]]) if count[k] >= 0.1 * count[0] else np.inf
+    depth = np.array([np.median(view.z[piece == k]) if count[k] >= 0.1 * count[0] else np.inf
                       for k in range(len(count))])
     # thin things fall apart: keep larger pieces that are not clearly behind the main one
     keep = (count >= 0.1 * count[0]) & (depth < depth[0] + 0.35)
-    return i[keep[piece]]
+    return view.index[keep[piece]]
 
 
 class Found(NamedTuple):
@@ -178,17 +188,26 @@ class Found(NamedTuple):
 class Thing:
     """An object, seen in one or more photos."""
 
-    def __init__(self, n: int):
-        self.inside = np.zeros(n, np.float32)   # how often a dot was under the mask
-        self.where = np.zeros(0, int)           # the dots that ever were
+    def __init__(self):
+        self.where = np.zeros(0, np.int32)      # the dots that were under the mask in any photo
+        self.inside = np.zeros(0, np.float32)   # how often each of them was
+        self.low, self.high = np.full(3, np.inf), np.full(3, -np.inf)   # they lie between
+        self.dots = self.where                  # those that belong to it
         self.words: Dict[str, float] = {}
         self.photos: List[int] = []
         self.scores: List[float] = []
         self.found: List[Found] = []
 
-    def add(self, dots, photo, word, score, mask, rough=False):
-        self.inside[dots] += score
-        self.where = np.union1d(self.where, dots)
+    def count(self, dots, votes):
+        where = np.union1d(self.where, dots)
+        inside = np.zeros(len(where), np.float32)
+        inside[np.searchsorted(where, self.where)] = self.inside
+        inside[np.searchsorted(where, dots)] += votes
+        self.where, self.inside = where, inside
+
+    def add(self, dots, low, high, photo, word, score, mask, rough=False):
+        self.count(dots, score)
+        self.low, self.high = np.minimum(self.low, low), np.maximum(self.high, high)
         self.words[word] = self.words.get(word, 0) + score
         if photo not in self.photos:
             self.photos.append(photo)
@@ -196,8 +215,8 @@ class Thing:
         self.found.append(Found(photo, np.packbits(mask), word, score, dots, rough))
 
     def merge(self, other):
-        self.inside[other.where] += other.inside[other.where]
-        self.where = np.union1d(self.where, other.where)
+        self.count(other.where, other.inside)
+        self.low, self.high = np.minimum(self.low, other.low), np.maximum(self.high, other.high)
         for word, score in other.words.items():
             self.words[word] = self.words.get(word, 0) + score
         self.photos = sorted(set(self.photos) | set(other.photos))
@@ -220,8 +239,8 @@ class Thing:
         return [(k, best[k][1]) for k in order]
 
     def overlap(self, here: np.ndarray, count: int) -> Tuple[float, float]:
-        """Like overlap() with the dots marked in here, count of them. Looks only at its own dots: a
-        room has a million, and there are hundreds of finds to compare with each other."""
+        """Common dots with the count dots marked in here, as share of the smaller one and of both
+        together."""
         both = np.count_nonzero(here[self.where])
         return (both / max(1, min(count, len(self.where))),
                 both / max(1, count + len(self.where) - both))
@@ -233,44 +252,64 @@ class Thing:
 
 def overlap(a: np.ndarray, b: np.ndarray) -> Tuple[float, float]:
     """Common dots as share of the smaller one and of both together."""
-    both = np.count_nonzero(a & b)
-    return (both / max(1, min(np.count_nonzero(a), np.count_nonzero(b))),
-            both / max(1, np.count_nonzero(a | b)))
+    both = len(np.intersect1d(a, b, True))
+    return both / max(1, min(len(a), len(b))), both / max(1, len(a) + len(b) - both)
+
+
+class Boxes:
+    """Bounds of all things so far, to compare a thing only with those it can have dots in common with:
+    a building has thousands."""
+
+    def __init__(self):
+        self.box = np.zeros((64, 6))
+
+    def set(self, k: int, low, high):
+        if k >= len(self.box):
+            self.box = np.concatenate([self.box, np.zeros_like(self.box)])
+        self.box[k] = [*low, *high]
+
+    def meet(self, n: int, low, high) -> np.ndarray:
+        box = self.box[:n]
+        return np.nonzero(np.all((box[:, :3] <= high) & (box[:, 3:] >= low), axis=1))[0]
 
 
 def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
            find: Callable[[Dict], List[Dict]], room: np.ndarray) -> List[Thing]:
     """One Thing per real object from the detections of all photos. room: dots of floor and walls."""
-    n, things, sees = len(p), [], []
+    things, sees, near, boxes = [], [], Near(p), Boxes()
+    here = np.zeros(len(p), bool)               # marks the dots of one find or thing at a time
     last = time.time()
     for k, photo in enumerate(photos):
         if time.time() - last > 10:
             last = time.time()
             LOG.info('  objects: photo %d of %d', k + 1, len(photos))
-        view = View(p, photo['T'], K, size, voxel)
+        view = View(p, near, photo['T'], K, size, voxel)
         sees.append(view.index)
-        free = copy.copy(view)
-        free.index = view.index[~room[view.index]]
+        free = view.only(~room[view.index])
         for d in sorted(box_masks(find(photo)), key=lambda d: -d['score']):
             # without floor and walls: they would connect a thing with others far behind it
             dots = lift(p, view if d['label'] in FLAT else free, d['mask'], voxel)
             if len(dots) < 30:
                 continue
-            here = np.zeros(n, bool)
             here[dots] = True
+            low, high = p[dots].min(0), p[dots].max(0)
             best, best_share = None, 0.25
-            for t in things:
+            for m in boxes.meet(len(things), low, high):
+                t = things[m]
                 if k in t.photos and t.word == d['label']:
                     # two of a kind in one photo are two things, unless the masks overlap a lot
                     if t.overlap(here, len(dots))[0] < 0.6:
                         continue
                 share, union = t.overlap(here, len(dots))
                 if (alike(d['label'], t.word) or union > 0.5) and share > best_share:
-                    best, best_share = t, share
+                    best, best_share = m, share
+            here[dots] = False
             if best is None:
-                best = Thing(n)
-                things.append(best)
-            best.add(dots, k, d['label'], d['score'], d['mask'], d.get('rough', False))
+                best = len(things)
+                things.append(Thing())
+            t = things[best]
+            t.add(dots, low, high, k, d['label'], d['score'], d['mask'], d.get('rough', False))
+            boxes.set(best, t.low, t.high)
     # what looked like two things from different sides may have grown together
     merged = True
     while merged:
@@ -278,21 +317,33 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
         for a in range(len(things)):
             if a >= len(things):                # they become fewer on the way
                 break
-            here = np.zeros(n, bool)
-            here[things[a].where] = True
-            for b in range(len(things) - 1, a, -1):
-                share, union = things[b].overlap(here, len(things[a].where))
-                if (alike(things[a].word, things[b].word) and share > 0.4) or union > 0.5:
-                    things[a].merge(things.pop(b))
-                    here[things[a].where] = True
+            t = things[a]
+            here[t.where] = True
+            # from the last to the first, as t may grow and they become fewer on the way
+            b = len(things)
+            while b > a + 1:
+                meet = boxes.meet(b, t.low, t.high)
+                b = int(meet[-1])
+                if b <= a:
+                    break
+                share, union = things[b].overlap(here, len(t.where))
+                if (alike(t.word, things[b].word) and share > 0.4) or union > 0.5:
+                    t.merge(things.pop(b))
+                    boxes.box[b:-1] = boxes.box[b + 1:]
+                    boxes.set(a, t.low, t.high)
+                    here[t.where] = True
                     merged = True
+            here[t.where] = False
+    looks = np.zeros(len(p), np.float32)
     for t in things:
         # votes of the photos that show this thing at all and see the dot
-        looks = np.zeros(n, np.float32)
         for k in t.photos:
             looks[sees[k]] += np.mean(t.scores)
-        t.share = np.where(looks > 0, t.inside / np.maximum(looks, 1e-6), 0)
-        t.dots = (t.share > (0.6 if t.word in WHOLE_BOX else 0.4)) & (t.inside > 0)
+        votes = looks[t.where]
+        for k in t.photos:
+            looks[sees[k]] = 0
+        share = np.where(votes > 0, t.inside / np.maximum(votes, 1e-6), 0)
+        t.dots = t.where[(share > (0.6 if t.word in WHOLE_BOX else 0.4)) & (t.inside > 0)]
     return things
 
 
@@ -341,7 +392,8 @@ def pick_views(thing: Thing, dots: np.ndarray, center, photos: List[Dict], size)
 
 
 def touching(p: np.ndarray, a: np.ndarray, b: np.ndarray, reach: float) -> bool:
-    if not a.any() or not b.any():
+    if not len(a) or not len(b) or np.any(p[a].min(0) > p[b].max(0) + reach) \
+            or np.any(p[b].min(0) > p[a].max(0) + reach):
         return False
     return bool(cKDTree(p[a]).query(p[b], distance_upper_bound=reach)[0].min() < reach)
 
@@ -353,7 +405,7 @@ def give_names(p: np.ndarray, things: List[Thing], photos: List[Dict], size, vox
     named: List[Thing] = []
     loose: List[Thing] = []
     last = time.time()
-    things = [t for t in things if len(t.photos) >= 2 and np.count_nonzero(t.dots) >= 25]
+    things = [t for t in things if len(t.photos) >= 2 and len(t.dots) >= 25]
     for n, t in enumerate(things):
         if time.time() - last > 10:
             last = time.time()
@@ -378,14 +430,14 @@ def give_names(p: np.ndarray, things: List[Thing], photos: List[Dict], size, vox
             continue
         t.words = {word: sum(t.words.values())}
         (loose if piece else named).append(t)
-    order = sorted(named, key=lambda t: -np.count_nonzero(t.dots))
+    order = sorted(named, key=lambda t: -len(t.dots))
     out: List[Thing] = []
     for t in order + loose:
         for whole in out:
             if whole.word == t.word and (
                     overlap(whole.dots, t.dots)[0] > 0.25 or (t.word in ONE_PIECE or t in loose)
                     and touching(p, whole.dots, t.dots, 4 * voxel)):
-                dots = whole.dots | t.dots
+                dots = np.union1d(whole.dots, t.dots)
                 whole.merge(t)
                 whole.dots = dots
                 break
@@ -412,7 +464,7 @@ def fit_walls(p: np.ndarray, n: np.ndarray, use: np.ndarray, floor_z: float,
     rng = np.random.default_rng(0)
     free = np.nonzero(use & (np.abs(n[:, 2]) < 0.3) & (p[:, 2] > floor_z + 0.1))[0]
     walls = []
-    for _ in range(40):
+    for _ in range(max(40, int(len(free) / 30000))):     # a building has more walls than a flat
         if len(free) < 0.4 / voxel ** 2:
             break
         xy, nn = p[free, :2], n[free, :2] / np.linalg.norm(n[free, :2], axis=1, keepdims=True)
@@ -504,13 +556,13 @@ def upright_box(q: np.ndarray, yaw: float, floor_z: float) -> Dict:
 def first_seen(p: np.ndarray, poses: np.ndarray, stamps: np.ndarray, photo_stamps: np.ndarray,
                K: np.ndarray, size, voxel: float, max_depth: float) -> np.ndarray:
     """When the depth camera first saw each dot, as position 0..1 between the photos of the path."""
-    when = np.full(len(p), np.inf)
+    when, near = np.full(len(p), np.inf), Near(p)
     last = -np.inf
     for T, t in zip(poses, stamps):
         if t - last < 0.3:
             continue
         last = t
-        view = View(p, T, K, size, voxel, scale=4, max_depth=max_depth)
+        view = View(p, near, T, K, size, voxel, scale=4, max_depth=max_depth)
         i = view.index
         when[i] = np.minimum(when[i], t)
     ok = np.isfinite(when)
@@ -524,7 +576,7 @@ def first_seen(p: np.ndarray, poses: np.ndarray, stamps: np.ndarray, photo_stamp
 def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.ndarray,
             stamps: np.ndarray, depth_K: np.ndarray, depth_size, voxel: float, max_depth: float,
             find: Optional[Callable[[Dict], List[Dict]]] = None,
-            max_photos: int = 200, name: Optional[Callable] = None) -> Tuple[Dict, np.ndarray, np.ndarray]:
+            max_photos: Optional[int] = None, name: Optional[Callable] = None) -> Tuple[Dict, np.ndarray, np.ndarray]:
     """find: gives the detections {'label', 'score', 'mask' [h,w]} in a photo, see objects.py.
     name: names a thing from its photos, see give_names(); without it the detector's words stay."""
     n = normals(p, poses[:, :3, 3])
@@ -543,6 +595,7 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
         # blurred photos give wrong names; and more photos than this add time but no objects
         sharp = 0.3 * np.median([f['sharpness'] for f in photos])
         use = [{**f, 'number': k} for k, f in enumerate(photos) if f['sharpness'] >= sharp]
+        max_photos = max_photos or max(200, OBJECT_PHOTOS * visited(poses))
         use = use[::int(np.ceil(len(use) / max_photos))]
         room = is_floor | (n[:, 2] < -0.35) & (p[:, 2] > floor_z + 1.2)
         room |= near_wall(p, fit_walls(p, n, ~is_floor, floor_z, voxel), NEAR_WALL)
@@ -553,7 +606,7 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
     furniture = np.zeros(len(p), bool)
     for t in things:
         if t.word not in FLAT and len(t.photos) >= 2:
-            furniture |= t.dots
+            furniture[t.dots] = True
     walls = fit_walls(p, n, ~furniture & ~is_floor, floor_z, voxel)
     is_wall = near_wall(p, walls, NEAR_WALL) & (np.abs(n[:, 2]) < 0.5) & ~is_floor
     is_ceiling = (n[:, 2] < -0.35) & (p[:, 2] > floor_z + 1.2) & ~is_wall
@@ -566,12 +619,9 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
 
     yaw, objects = room_angle(walls), []
     # small things are written last: the plant on the table stays a plant
-    for t in sorted(things, key=lambda t: -np.count_nonzero(t.dots)):
+    for t in sorted(things, key=lambda t: -len(t.dots)):
         word, flat = t.word, t.word in FLAT
-        dots = t.dots.copy()
-        if not flat:
-            dots &= ~is_floor & ~is_wall
-        i = np.nonzero(dots)[0]
+        i = t.dots if flat else t.dots[~is_floor[t.dots] & ~is_wall[t.dots]]
         if len(i) < 25 or len(t.photos) < 2:
             continue
         piece = pieces(p[i], 5 * voxel)
@@ -634,7 +684,7 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     t0 = time.time()
     meta = json.loads((model / 'meta.json').read_text())
     p, _ = read_cloud(model / 'cloud.ply')
-    rec = Recording(bag)
+    rec = open_recording(bag)
     nodes, poses, _ = camera_path(rec)
     photos = posed_photos(rec, nodes, poses)
     if len(photos) != len(meta['path']):
@@ -669,11 +719,13 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
             answer = namer([(rec.decode_photo(f['jpeg']), m) for f, m in views], guess)
             steps.name(guess, *answer)
             return answer
-    info = rec.depth_info
+    info, parts = rec.depth_info, parts_of(rec) or [len(poses)]
     scene, segment, seen = analyse(
         p, photos, rec.K, rec.size, poses, np.array([n['stamp'] for n in nodes]),
         np.array(info.k, float).reshape(3, 3), (info.width, info.height), meta['voxel'],
-        meta.get('max_depth', 4.0), find, name=name)
+        meta.get('max_depth', 4.0), find, name=name,
+        max_photos=sum(max(200, OBJECT_PHOTOS * visited(poses[a:b])) for a, b in zip(
+            np.cumsum([0, *parts]), np.cumsum(parts))))
     clear(model)
     write_scene(model, scene, segment, seen)
     # without lens distortion, like the outlines

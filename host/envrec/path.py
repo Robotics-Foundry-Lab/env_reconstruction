@@ -142,6 +142,8 @@ def smooth_path(rec: Recording, nodes: List[Dict]) -> Optional[np.ndarray]:
 
 def camera_path(rec: Recording) -> Tuple[List[Dict], np.ndarray, bool]:
     """Depth images, the pose of each, and whether the loops are closed in these poses."""
+    if hasattr(rec, 'parts'):       # merged: solved together already, see merge.py
+        return rec.camera_path()
     nodes = rec.nodes()
     if len(nodes) < 10:
         raise RuntimeError('Almost no depth image has a pose in TF: was Navigation running?')
@@ -153,8 +155,24 @@ def camera_path(rec: Recording) -> Tuple[List[Dict], np.ndarray, bool]:
     return nodes, np.array([n['live'] for n in nodes]), False
 
 
-def save_path(file: Path, nodes: List[Dict], poses: np.ndarray, loops: bool):
-    """The camera's way as the GUI shows it: by odometry alone, live with its jumps, and corrected."""
+def save_path(file: Path, nodes: List[Dict], poses: np.ndarray, loops: bool, parts: List[int] = None):
+    """The camera's way as the GUI shows it: by odometry alone, live with its jumps, and corrected.
+    parts: how many of the nodes each recording has, if several are merged."""
+    if parts and len(parts) > 1:
+        ways, k = [], 0
+        for n in parts:
+            save_path(file, nodes[k:k + n], poses[k:k + n], loops)
+            ways.append(json.loads(file.read_text()))
+            k += n
+        moved = [w['moved'] for w in ways]
+        file.write_text(json.dumps({
+            'loops': loops, 'parts': parts, 'length': round(sum(w['length'] for w in ways), 2),
+            'seconds': round(sum(w['seconds'] for w in ways), 1),
+            'jumps': sum(w['jumps'] for w in ways),
+            'moved': {'median': float(np.median([m['median'] for m in moved])),
+                      'max': max(m['max'] for m in moved)},
+            **{kind: sum((w[kind] for w in ways), []) for kind in ('odom', 'live', 'smooth')}}))
+        return
     odom, live = np.array([n['odom'] for n in nodes]), np.array([n['live'] for n in nodes])
     shift = live @ _inv(odom)                   # map -> odom: changes whenever the SLAM corrects
     here = np.einsum('nij,nj->ni', shift[1:], odom[1:, :, 3]) - np.einsum(
@@ -172,8 +190,15 @@ def save_path(file: Path, nodes: List[Dict], poses: np.ndarray, loops: bool):
         'smooth': np.round(poses[:, :3, 3], 3).tolist()}))
 
 
+def parts_of(rec) -> List[int]:
+    """How many depth images each of the merged recordings has."""
+    return [len(stamps) for stamps, _ in getattr(rec, 'solved', ())]
+
+
 def posed_photos(rec: Recording, nodes: List[Dict], poses: np.ndarray) -> List[Dict]:
     """The chosen photos with their pose T on the smooth path."""
+    if hasattr(rec, 'parts'):
+        return rec.posed_photos(nodes, poses)
     stamps = np.array([n['stamp'] for n in nodes])
     photos = rec.photos()
     for f in photos:

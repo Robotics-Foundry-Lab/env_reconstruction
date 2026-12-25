@@ -134,3 +134,30 @@ class TfBuffer:
         if a is None or b is None or a[0] != b[0]:
             return None
         return invert(b[1]) @ a[1]
+
+
+class Near:
+    """Finds the points around a camera without looking at all of them: a building has many millions."""
+
+    def __init__(self, p: np.ndarray, cell: float = 2.0):
+        self.cell = cell
+        at = np.floor(p[:, :2] / cell).astype(np.int64)
+        self.order = np.lexsort(at.T)
+        at = at[self.order]
+        first = np.r_[True, np.any(np.diff(at, axis=0) != 0, axis=1)] if len(at) else np.zeros(0, bool)
+        start = np.nonzero(first)[0]
+        self.cells = at[start]
+        self.spans = np.stack([start, np.r_[start[1:], len(at)]], 1)
+
+    def __call__(self, eye: np.ndarray, reach: float) -> np.ndarray:
+        """Sorted numbers of all points up to reach away from the eye (and some more)."""
+        lo, hi = np.floor((eye[:2] - reach) / self.cell), np.floor((eye[:2] + reach) / self.cell)
+        ok = np.all((self.cells >= lo) & (self.cells <= hi), axis=1)
+        if not ok.any():
+            return np.zeros(0, np.int64)
+        return np.sort(np.concatenate([self.order[a:b] for a, b in self.spans[ok]]))
+
+
+def visited(poses: np.ndarray) -> int:
+    """Size of the area the camera was in: number of 2 m x 2 m squares."""
+    return len(np.unique(np.floor(np.asarray(poses)[:, :2, 3] / 2.0).astype(int), axis=0))

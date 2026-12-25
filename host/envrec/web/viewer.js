@@ -30,6 +30,7 @@ export class Viewer {
     this.orbit = roomControls(this.camera, this.renderer.domElement);
     this.orbit.addEventListener('start', () => { this.flight = null; });
     this.cloud = null;
+    this.match = null;          // merged recordings, a colour for each
     this.lines = {};
     this.shown = { cloud: true, boxes: false, paths: {} };
     this.kept = () => true;     // which objects the confidence slider leaves
@@ -68,7 +69,7 @@ export class Viewer {
       this.onPick?.(segment >= FIRST_OBJECT ? segment : null);
     });
     dom.addEventListener('dblclick', (e) => {
-      const p = this.cloud?.object.visible && this.cloud.pick(...at(e));
+      const p = this.dots?.object.visible && this.dots.pick(...at(e));
       if (p) this.orbit.target.copy(p);
     });
   }
@@ -89,6 +90,22 @@ export class Viewer {
     this.cloud = new PointCloud(data);
     this.scene.add(this.cloud.object);
   }
+
+  setMatch(bytes) {
+    if (this.match) {
+      this.scene.remove(this.match.object);
+      this.match.dispose();
+      this.match = null;
+    }
+    if (!bytes) return;
+    const data = parsePly(bytes);
+    shuffle(data);
+    this.match = new PointCloud(data);
+    this.scene.add(this.match.object);
+  }
+
+  // The dots to show now
+  get dots() { return this.shown.match ? this.match : this.cloud; }
 
   // The dots of deleted objects are "other" again, as they will be on the robot
   setDeleted(deleted) {
@@ -119,17 +136,22 @@ export class Viewer {
     this.lines = {};
     for (const kind of paths ? ['odom', 'live', 'smooth'] : []) {
       const geometry = new THREE.BufferGeometry().setFromPoints(paths[kind].map((p) => new THREE.Vector3(...p)));
-      const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({ color: PATH_COLORS[kind], depthTest: false, transparent: true }));
+      const segments = []; // merged recordings: no line from the end of one to the start of the next
+      const ends = new Set();
+      (paths.parts || []).reduce((end, n) => { ends.add(end + n - 1); return end + n; }, 0);
+      for (let i = 0; i + 1 < paths[kind].length; i++) if (!ends.has(i)) segments.push(i, i + 1);
+      geometry.setIndex(segments);
+      const line = new THREE.LineSegments(geometry, new THREE.LineBasicMaterial({ color: PATH_COLORS[kind], depthTest: false, transparent: true }));
       line.renderOrder = 10;
       this.lines[kind] = line;
       this.overlay.add(line);
     }
   }
 
-  setHeights(lo, hi) { this.cloud?.setRamp(lo, hi); }
+  setHeights(lo, hi) { for (const c of [this.cloud, this.match]) c?.setRamp(lo, hi); }
 
   bounds() {
-    if (this.cloud && this.shown.cloud) return this.cloud.box.clone();
+    if (this.dots && this.shown.cloud) return this.dots.box.clone();
     const box = new THREE.Box3();
     for (const line of Object.values(this.lines)) box.expandByObject(line);
     return box.isEmpty() ? new THREE.Box3(new THREE.Vector3(-2, -2, 0), new THREE.Vector3(2, 2, 1)) : box;
@@ -171,8 +193,8 @@ export class Viewer {
     this.orbit.update();
     for (const [kind, line] of Object.entries(this.lines)) line.visible = Boolean(this.shown.paths[kind]);
     const r = this.renderer;
-    const cloud = this.shown.cloud && this.cloud;
-    if (this.cloud) this.cloud.object.visible = Boolean(cloud);
+    const cloud = this.shown.cloud && this.dots;
+    for (const c of [this.cloud, this.match]) if (c) c.object.visible = c === cloud;
     this.grid.visible = !cloud;
     if (cloud) {
       cloud.updateScale(this.camera, r.getDrawingBufferSize(new THREE.Vector2()).y, r.getPixelRatio());

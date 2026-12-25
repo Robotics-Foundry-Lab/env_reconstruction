@@ -116,7 +116,7 @@ Options (`./envrec.sh build --help`):
 
 | Option | |
 |---|---|
-| `--voxel 0.03` | distance between the dots in m (default 0.02). Larger: smaller file and less GPU memory for big areas |
+| `--voxel 0.03` | distance between the dots in m (default 0.02). Larger: smaller file and less memory for very big areas |
 | `--max-depth 3` | leave out what was farther away than this (default 4 m): fewer frayed edges |
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
@@ -132,6 +132,7 @@ The page runs the same steps as `build`, one by one or all together, and shows w
 | Step | Shows |
 |---|---|
 | Recording | the recordings on the robot and on this PC; downloads one |
+| Match the scans | only for merged scans: each scan in its colour, and photos with the details they have in common |
 | Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
 | Point cloud | the dots; spacing and depth range can be set |
 | Find objects | every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
@@ -143,6 +144,26 @@ sends them too. Building the dots or finding the objects again removes them (the
 `envrec.sh` needs no `sudo` if you are in the `docker` group (`sudo usermod -aG docker $USER`, once).
 The page has no password and is only reachable from this PC (`--host 0.0.0.0` opens it to the network,
 `--port` changes the port). Ctrl+C in the terminal stops it, and a step that is running.
+
+### Merge several scans
+
+Several recordings of the same room, or of rooms that overlap, can become one model: what one drive did
+not see comes from another. In the browser click **Merge scans…**, tick the recordings (2 to 8, they must be on
+this PC) and click *Find the match*. Then the scans appear on top of each other, each in its colour. If
+they fit, *Run the missing steps* builds one point cloud and finds the objects, as for a single scan.
+Or in the terminal:
+
+```bash
+./envrec.sh merge --recordings 0002_20261223-211029,0004_20261223-211958   # prints the id of the result
+./envrec.sh build --robot ROBOT:8080 --recording merged_20261225-122848
+```
+
+- The scans may start anywhere, face any direction and be taken at another time of day. They need a part of the room
+  in common, best seen from a similar direction.
+- A scan that matches none of the others is left out, and the page says so.
+- All scans must come from the same kind of depth camera at the same resolution, and from one floor of the building.
+- What moved between the recordings (chairs, people) can appear twice or blurred.
+- *Remove this merge* deletes only the merged model; the recordings stay.
 
 ### Floor, walls and objects
 
@@ -390,13 +411,19 @@ surface go: they are mostly noise floating in the air.
 
 Every remaining voxel gives one dot in its centre. That is why the dots lie on an even 2 cm grid.
 
+**Large areas.** The GPU only holds the part of the map around the camera, the rest waits in main memory
+(`World` in `dots.py`). A depth image doesn't change anything beyond its reach, so the map is exactly the
+same. The mesh is made in pieces of 4000 blocks, because NVBLOX needs about six times the memory of the
+map for it.
+
 #### 3. Colour the dots
 
 NVBLOX can colour its map too, but leaves about a third of the surface grey. So the colours come
 straight from the photos:
 
 1. **Choose photos.** Whenever the camera has moved 12 cm or turned 6°, the sharpest image of the next
-   half second. For long recordings the steps grow, so that there are at most about 500 photos.
+   half second. For long recordings the steps grow, so that there are at most about
+   500 photos, or 40 per 2 m x 2 m that the camera was in if that is more.
 2. **Find out who sees what.** Each dot is projected into each photo. It counts as seen only if its
    distance matches the surface that NVBLOX sees from there, within 3 cm + 1 %. So a chair doesn't
    print its colour onto the wall behind it.
@@ -444,6 +471,25 @@ flowchart TB
 6. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
 
+### Merging recordings
+
+Every recording has its own `map` frame, which starts where the robot stood. All are level, in metres and have the
+floor at height 0, so only a turn and a shift between them are unknown. `merge.py` finds them:
+
+1. **Photos.** SIFT finds up to 1500 details per photo, and a coarse NVBLOX map (4 cm) gives their place in 3D.
+   Every pair of photos with enough details in common votes for a turn and shift (RANSAC); the one that
+   most pairs agree on wins.
+2. **Shape, if the photos find nothing.** The upright surfaces seen from above are laid over each other in
+   every direction. As rooms look alike, this has to fit much better than any other position.
+3. **Surfaces.** ICP moves the surfaces exactly onto each other.
+4. **Check.** Each photo's depth is compared with the other recording's map from the same place. Less than 35 %
+   agreement is no match (55 % without matching photos). The same room gives about 70 to 85 %, different rooms about 10 %.
+5. **One graph.** Each path is bent by a few cm of drift, so a turn and shift alone would double some
+   walls. All paths go into one pose graph, stiff as their odometry and tied together at every pair of
+   photos that sees the same. Ties that contradict the others lose their weight.
+
+Then all depth images are fused into one voxel map, and the colours come from the photos of all recordings.
+
 ### An example
 
 Recording 0004, a room driven through in 68 s (6 m of path):
@@ -465,6 +511,7 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
 | `objects.py` | `Finder`: SAM 3 and the `WORDS` it looks for |
 | `names.py` | `Namer`: the question to the vision language model, `SAME` for words that mean the same |
+| `merge.py` | `match()` two recordings, `bend()` the common pose graph, `Merged` reads like a single recording |
 | `export.py`, `robot.py` | write `cloud.ply`, download and upload |
 
 ## Files

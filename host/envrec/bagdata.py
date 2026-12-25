@@ -12,7 +12,7 @@ import numpy as np
 from rosbags.highlevel import AnyReader
 from rosbags.typesys import get_typestore, Stores
 
-from .geometry import rotation_angle, TfBuffer
+from .geometry import rotation_angle, TfBuffer, visited
 
 LOG = logging.getLogger('envrec.bag')
 
@@ -20,6 +20,7 @@ COLOR_TOPIC = '/camera0/color/image_raw/compressed'
 COLOR_INFO = '/camera0/color/camera_info'
 DEPTH_TOPICS = ('/env_reconstruction/depth', '/camera0/realsense_splitter_node/output/depth')
 DEPTH_INFO = '/camera0/depth/camera_info'
+PHOTOS_PER_SQUARE = 40    # for each 2 m x 2 m that the camera was in
 MIN_GAP = 0.115  # s between the depth images that are used: at most every 4th of the camera's 30 Hz
 
 
@@ -39,9 +40,17 @@ def sharpness(jpeg: bytes) -> float:
     return float(cv2.Laplacian(img, cv2.CV_32F).var())
 
 
+def open_recording(bag: Path, **options):
+    """The recording in this bag folder, or the merged ones if merge.json lies next to it."""
+    if (bag.parent / 'merge.json').exists():
+        from .merge import Merged
+        return Merged(bag.parent, **options)
+    return Recording(bag, **options)
+
+
 class Recording:
     def __init__(self, bag: Path, min_move: float = 0.12, min_turn_deg: float = 6.0,
-                 max_photos: int = 500, window: float = 0.5):
+                 max_photos: Optional[int] = None, window: float = 0.5):
         self.bag = bag
         self.min_move = min_move
         self.min_turn = np.radians(min_turn_deg)
@@ -156,16 +165,19 @@ class Recording:
 
     def plan_photos(self):
         """Pose of every color image, then the motion thresholds, raised until at most
-        max_photos photos are expected."""
+        max_photos photos are expected (default: depends on the size of the area)."""
         self.poses = [self.camera_pose(self.color_frame, s) for s in self.color_stamps]
         valid = sum(p is not None for p in self.poses)
         LOG.info('%d of %d color images have a camera pose', valid, len(self.poses))
         if valid < 10:
             raise RuntimeError('Almost no color image has a pose in TF: was Navigation running?')
+        # 500 are enough for a flat, a larger area needs more
+        most = self.max_photos or max(500, PHOTOS_PER_SQUARE * visited(
+            [p for p in self.poses if p is not None]))
         scale = 1.0
         for _ in range(30):
             n = self._count(scale)
-            if n <= self.max_photos:
+            if n <= most:
                 break
             scale *= 1.15
         self.scale = scale

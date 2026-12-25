@@ -6,6 +6,8 @@
   envrec analyse --robot 192.168.1.50:8080 --recording 0003_20261222-201500   (floor, walls,
                                                 objects of a model that was built before)
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
+  envrec merge  --recordings 0002_20261223-211029,0004_20261223-211958   (find how they fit together,
+                                                then build the merged_... like a recording)
   envrec gui    [--robot 192.168.1.50:8080]   (all of this in the browser, and editing the objects)
 
 Work folder per recording:
@@ -25,6 +27,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import time
 
@@ -32,9 +35,16 @@ LOG = logging.getLogger('envrec')
 MODEL = 'model_nvblox'
 
 
-def model_name(rec_id: str) -> str:
+def model_name(rec_id: str, folder: Path = None) -> str:
     m = re.match(r'^(\d{4})_(\d{4})(\d{2})(\d{2})', rec_id)
-    return f'Scan {m.group(1)} {m.group(2)}-{m.group(3)}-{m.group(4)}' if m else rec_id[:60]
+    if m:
+        return f'Scan {m.group(1)} {m.group(2)}-{m.group(3)}-{m.group(4)}'
+    try:
+        data = json.loads((folder / 'merge.json').read_text())
+        parts = [r['id'] for r in data.get('recordings') or []] or data['sources']
+        return ('Merged ' + ' '.join(p.split('_')[0] for p in parts))[:60]
+    except (TypeError, OSError, ValueError, KeyError):
+        return rec_id[:60]
 
 
 def cmd_list(args):
@@ -57,10 +67,26 @@ def cmd_download(args):
 
 
 def cmd_path(args):
-    from .bagdata import Recording
-    from .path import camera_path, save_path
+    from .bagdata import open_recording
+    from .path import camera_path, parts_of, save_path
     root = Path(args.work) / args.recording
-    save_path(root / MODEL / 'path.json', *camera_path(Recording(root / 'bag')))
+    rec = open_recording(root / 'bag')
+    save_path(root / MODEL / 'path.json', *camera_path(rec), parts_of(rec))
+
+
+def cmd_merge(args):
+    from .merge import run
+    work = Path(args.work)
+    ids = [r.strip() for r in args.recordings.split(',') if r.strip()]
+    for rec in ids:
+        if not (work / rec / 'bag').is_dir():
+            raise SystemExit(f'{rec} is not on this PC: download it first')
+    folder = work / (args.recording or f'merged_{datetime.datetime.now():%Y%m%d-%H%M%S}')
+    folder.mkdir(parents=True, exist_ok=True)
+    run(work, folder, ids)
+    if (folder / MODEL).exists():               # built with the earlier match: doesn't fit any more
+        shutil.rmtree(folder / MODEL)
+    LOG.info('Next: build --recording %s', folder.name)
 
 
 def cmd_gui(args):
@@ -73,7 +99,7 @@ def cmd_build(args):
     if args.bag:
         bag = Path(args.bag)
         rec_id = args.recording or bag.resolve().parent.name
-    elif args.recording and args.robot:
+    elif args.recording and (args.robot or (work / args.recording / 'merge.json').exists()):
         rec_id = args.recording
         bag = work / rec_id / 'bag'
     else:
@@ -81,7 +107,7 @@ def cmd_build(args):
     root, t0 = work / rec_id, time.time()
     root.mkdir(parents=True, exist_ok=True)
     logging.getLogger().addHandler(logging.FileHandler(root / 'envrec.log'))
-    if not args.bag:
+    if not args.bag and not (root / 'merge.json').exists():
         from .robot import Robot
         Robot(args.robot).download(rec_id, root)
 
@@ -97,7 +123,7 @@ def cmd_build(args):
     p = result['points']
     lo, hi = np.percentile(p, 1, axis=0), np.percentile(p, 99, axis=0)
     (model / 'meta.json').write_text(json.dumps({
-        'name': args.name or model_name(rec_id),
+        'name': args.name or model_name(rec_id, root),
         'recording': rec_id,
         'created': datetime.datetime.now().isoformat(timespec='seconds'),
         'points': len(p),
@@ -206,6 +232,9 @@ def main(argv=None):
     dl = sub.add_parser('download', help='only download a recording')
     dl.add_argument('--robot', required=True)
     dl.add_argument('--recording', required=True)
+    me = sub.add_parser('merge', help='match several recordings of the same place, to build one model')
+    me.add_argument('--recordings', required=True, help='ids of downloaded recordings, with commas')
+    me.add_argument('--recording', help='id of the result (default: merged_<date>-<time>)')
     pa = sub.add_parser('path', help='only the corrected camera path of a downloaded recording')
     pa.add_argument('--recording', required=True)
     gu = sub.add_parser('gui', help='run and check every step in the browser, edit the objects')
@@ -213,7 +242,7 @@ def main(argv=None):
     gu.add_argument('--port', type=int, default=8090)
     gu.add_argument('--host', default='127.0.0.1',
                     help='default: only this PC. 0.0.0.0: everyone in the network, there is no password')
-    for sp in (lp, bp, an, up, dl, pa, gu):
+    for sp in (lp, bp, an, up, dl, me, pa, gu):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')
     args = p.parse_args(argv)
@@ -221,7 +250,8 @@ def main(argv=None):
                         datefmt='%H:%M:%S', stream=sys.stdout)
     logging.getLogger('httpx').setLevel(logging.WARNING)     # a line per request to Hugging Face
     {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload,
-     'download': cmd_download, 'path': cmd_path, 'gui': cmd_gui}[args.cmd](args)
+     'download': cmd_download, 'path': cmd_path, 'merge': cmd_merge,
+     'gui': cmd_gui}[args.cmd](args)
 
 
 if __name__ == '__main__':
