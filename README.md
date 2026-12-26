@@ -110,7 +110,8 @@ The result is in `work/<recording>/model_nvblox/`:
 |---|---|
 | `cloud.ply` | the point cloud with RGB colours (binary PLY: float x y z, uchar red green blue). Uploaded for the 3D Scans tab; also opens in CloudCompare, MeshLab or Open3D |
 | `preview.jpg`, `meta.json` | thumbnail from above and the facts for the tab: size, spacing, camera path |
-| `trajectory.json` | the smooth path of the depth camera in the `map` frame |
+| `trajectory.json`, `camera.json` | the smooth path of the depth camera in the `map` frame, and the measured error of its distances |
+| `cloud_nvblox.ply` | after the analysis: the dots as NVBLOX made them, without the added parts |
 
 Options (`./envrec.sh build --help`):
 
@@ -120,6 +121,7 @@ Options (`./envrec.sh build --help`):
 | `--max-depth 3` | leave out what was farther away than this (default 4 m): fewer frayed edges |
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
+| `./envrec.sh upload … --only-cloud` | only the dots, without boxes, names and photos. Objects that the robot has for this model go |
 
 ### All steps in the browser
 
@@ -135,9 +137,15 @@ The page runs the same steps as `build`, one by one or all together, and shows w
 | Match the scans | only for merged scans: each scan in its colour, and photos with the details they have in common |
 | Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
 | Point cloud | the dots; spacing and depth range can be set |
-| Find objects | every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
+| Find objects | *Photos to search*: all, or only every 2nd to 10th for a quick result. Every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
 | Check objects | the 3D boxes, and a list with the objects of one kind in one row that unfolds; a click on its title minimizes it. Click an object to see its photos; rename it (F2 or double-click) or delete it (Del); Ctrl+Z undoes, deleted ones can be restored. *Min. confidence* hides unsure objects and can delete them together |
-| Upload | sends the model with your changes to the robot |
+| Upload | sends the model with your changes to the robot, or without *With the objects* only the dots |
+
+**Build and upload, without objects** is the fastest way to the robot: it skips the search for objects, which
+takes most of the time. The objects can still be found later and uploaded then.
+
+**3D view** at the top switches to the same view as the robot's [3D Scans tab](#3-view-it-browser): fly, measure, cut, floor
+plan, replay. It needs no robot.
 
 Changes are saved at once in `model_nvblox/found/`, next to what the analysis found; `./envrec.sh upload`
 sends them too. Building the dots or finding the objects again removes them (the page asks first).
@@ -150,7 +158,7 @@ The page has no password and is only reachable from this PC (`--host 0.0.0.0` op
 Several recordings of the same room, or of rooms that overlap, can become one model: what one drive did
 not see comes from another. In the browser click **Merge scans…**, tick the recordings (2 to 8, they must be on
 this PC) and click *Find the match*. Then the scans appear on top of each other, each in its colour. If
-they fit, *Run the missing steps* builds one point cloud and finds the objects, as for a single scan.
+they fit, *Build and find objects* builds one point cloud and finds the objects, as for a single scan.
 Or in the terminal:
 
 ```bash
@@ -178,9 +186,22 @@ model built earlier, or to look for other things, run it alone; the dots are not
 | Option of `build` and `analyse` | |
 |---|---|
 | `--objects "chair,printer"` | English words to look for instead of the usual furniture (`WORDS` in `host/envrec/objects.py`) |
+| `--every 10` | search only every 10th photo: a quick look, see below |
 | `--no-names` | keep the detector's words, without the vision language model |
 | `--no-objects` | only floor, walls and ceiling; needs no models |
 | `--no-scene` (`build` only) | no analysis at all |
+
+**A quick first look:** `--every 5` or `--every 10` (in the browser *Photos to search*) searches only the sharpest photo of
+every 5 or 10. The dots don't change, only the search gets faster. Recording 0006, 128 objects with all photos:
+
+| | Build and analysis | Of these objects |
+|---|---|---|
+| all photos | about 6 min | all |
+| `--every 5` | 3.0 min | 80 % |
+| `--every 10` | 1.9 min | 51 % |
+
+Normally an object must be seen in two photos. Here one is enough if SAM 3 is sure, so a few more are wrong. Run the search again with all photos
+before you rename or delete objects.
 
 It adds to the model: `scene.json` (floor, walls, objects with their boxes), `points.bin` (for each
 dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`, up to three photos per
@@ -251,7 +272,7 @@ Settings in the panel (remembered by the browser):
 
 | Setting | |
 |---|---|
-| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Parts**: floor, walls, ceiling and each object in its own colour |
+| Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Distance**: a heatmap of the distance from where you look, red is near and blue far; it follows the camera, also during **Play path**. **Parts**: floor, walls, ceiling and each object in its own colour |
 | Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
 | Points shown | draws only a share of the points (evenly over the model), for phones and slow PCs |
@@ -366,6 +387,29 @@ For a depth image between two scans, both corrections are applied to its odometr
 results are blended by time. The correction changes gradually this way, and never jumps. After the last
 stored scan the live pose is used: nothing was corrected any more.
 
+#### Fitting the path to the depth images
+
+This path is right to a few centimetres. That is not enough for a table leg: in each image it would lie in another
+place, and the average of all images would wipe it out. So `refine.py` compares the depth images themselves. It
+takes an image every 8 cm or 4° and pairs it with those right after it and with up to ten others that looked at the
+same place at another time. The surface in one has to lie on the surface in the other. All poses are solved
+together, held by the odometry between them and by the path above. It takes seconds, half a minute for a
+building.
+
+On the way, two errors of the camera are measured for each recording:
+
+- **Its direction.** The floor has to be flat and level. The camera turned out to be 0.6 to 0.8° off its description.
+- **Its distances.** The error of a stereo camera grows with the square of the distance. With it the path gets
+  longer than the lidar says, so the right correction is the one that keeps its length. Here the camera
+  measured about 2.5 cm too far at 1 m and 10 cm at 2 m. Without the correction, the ceiling was at 2.6 m instead of 2.4 m.
+
+| | 0006 | 0007 |
+|---|---|---|
+| the same surface in two images, before: more than 5 cm apart | 22 % | 23 % |
+| after | 10 % | 9 % |
+
+If the result isn't better, or a pose moves by more than 50 cm, the path stays as it was.
+
 ### From depth images to the point cloud
 
 ```mermaid
@@ -411,6 +455,13 @@ surface go: they are mostly noise floating in the air.
 
 Every remaining voxel gives one dot in its centre. That is why the dots lie on an even 2 cm grid.
 
+**Table legs and floor.** Many more camera rays pass beside a leg than hit it, so the average wipes it out, although each
+depth image shows it. The floor suffers too: the camera is only 12 cm above it, and its rays skim over it for metres.
+`thin.py` therefore counts for every voxel how many depth images from different places measured something there, and how many looked through it.
+What at least 5 measured, and 35 % of those that would have seen it, becomes a dot, unless it is only a surface that the
+cloud has already, seen inexactly. What was measured within 4 cm of the floor's height is floor. In recording 0007 this adds
+about 180,000 dots of thin things and 16 m² of floor, in 9 s.
+
 **Large areas.** The GPU only holds the part of the map around the camera, the rest waits in main memory
 (`World` in `dots.py`). A depth image doesn't change anything beyond its reach, so the map is exactly the
 same. The mesh is made in pieces of 4000 blocks, because NVBLOX needs about six times the memory of the
@@ -434,8 +485,9 @@ straight from the photos:
 5. **Blend.** The colour is the average of the 4 photos, weighted by score³, so the best one
    dominates.
 
-Dots that no photo sees take the colour of the nearest coloured dot within 8 cm. Without one, they
-are left out.
+The depth camera sees more than the colour camera, above all below it: near the robot the floor and the ends of
+table legs are measured, but in no photo. They take the colour of the floor or leg next to them. Other dots that no photo sees take the
+colour of the nearest coloured dot within 8 cm; without one, they are left out.
 
 ### Floor, walls and objects in the point cloud
 
@@ -447,7 +499,11 @@ flowchart TB
     photos["sharp photos"] --> sam["2. SAM 3: which words,<br/>where, exact outline"]
     sam --> lift["3. Outline onto the dots<br/>this photo sees"]
     cloud --> lift
-    lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> name["5. Qwen3-VL looks<br/>and names it"] --> box["6. Upright 3D box"]
+    depth[("depth images")] --> lift
+    lift --> merge["4. Join what is the same<br/>object in several photos"] --> vote["each dot votes"] --> name["5. Qwen3-VL looks<br/>and names it"]
+    box["7. Upright 3D box"]
+    depth --> fill["6. Add missing parts,<br/>smooth the surfaces"]
+    name --> fill --> box
     room --> box
     box --> out[("scene.json, points.bin")]
 ```
@@ -459,7 +515,8 @@ flowchart TB
 2. **Objects in the photos.** [SAM 3](https://huggingface.co/facebook/sam3) gets a list of words
    and gives the exact outline of everything that fits one of them. Blurred photos are left out.
 3. **From the photo to 3D.** Every dot that the photo sees and that lies inside the outline belongs to
-   the object. Dots far behind it, seen past its edge, are removed.
+   the object, if it is as far away as the depth camera measured there at the same moment. So what is behind a thin leg or past the
+   edge of the outline doesn't get into the object.
 4. **The same object in many photos** has mostly the same dots. Such finds are joined, also when the names are
    only similar (chair, stool). A dot belongs to the object if enough of the photos that see it
    agree, and the name with the best total score wins. One photo alone is not enough for an object.
@@ -468,7 +525,15 @@ flowchart TB
    gets the best photos of each object with a red line around it and says what it is. If SAM 3 is sure
    (0.6 or more, in at least 3 photos), only a surer answer changes its word. Pieces of one
    thing are joined, and what is nothing, or seen too rarely and unsurely, is dropped.
-6. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
+6. **Missing parts.** What the depth images show inside the outlines of an object, but the cloud doesn't have, is
+   added with the colour of the photo: table and chair legs, for example (`measured.py`). At least two photos must have measured it, few may
+   look through it, and it must hang together with the object. What lies closer to a surface of the cloud than the camera is exact
+   is that surface, not something new. Then dots at the edges go to the object that most similar dots around them belong
+   to, and each dot moves by up to 2 cm onto the surface of its own object, so surfaces get smooth and edges stay.
+   Mirrors, TVs, monitors and windows can't be measured: they are holes, or show the room in the mirror. `panes.py` closes them flat. It looks for
+   the upright plane through the frame or wall at the edge of the outline on which the outlines of all photos fall onto the
+   same place, and fills them there with the colours of the photo.
+7. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
 
 ### Merging recordings
@@ -507,8 +572,12 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 |---|---|
 | `bagdata.py`, `geometry.py` | read the bag, look up TF poses, choose the photos |
 | `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
+| `refine.py` | `refine()` fits the path to the depth images and measures the errors of the camera |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
+| `thin.py` | `thin_parts()` adds table legs and floor that NVBLOX averages away |
 | `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
+| `measured.py` | `Measured` compares dots with the depth images, `missing()` adds parts, `smooth()` the surfaces |
+| `panes.py` | `close_panes()` fills mirrors, screens and windows |
 | `objects.py` | `Finder`: SAM 3 and the `WORDS` it looks for |
 | `names.py` | `Namer`: the question to the vision language model, `SAME` for words that mean the same |
 | `merge.py` | `match()` two recordings, `bend()` the common pose graph, `Merged` reads like a single recording |
@@ -523,8 +592,9 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, dots, scene, objects, names, export, robot, gui);
-                        envrec/web/: page of the GUI. web/scans/ are copies of feature_manager's
+                        envrec.sh, envrec/ (bagdata, path, refine, dots, thin, scene, measured, panes, objects, names, export, robot, gui);
+                        envrec/web/: page of the GUI. web/scans/ and robot.css are copies of feature_manager's,
+                        view.html is its 3D Scans tab
 docs/                   figures of this README and the script that draws them
 ```
 
@@ -537,8 +607,9 @@ set under `reconstruction:` in `features.yml`.
 
 - The model shows the scene as it was. People or doors that moved during the scan become
   blurry ghosts.
-- What the depth camera never saw or can't measure is missing: behind furniture, windows, mirrors,
-  black surfaces, anything beyond 4 m. Edges seen only briefly from far away look frayed.
+- What the depth camera never saw or can't measure is missing: behind furniture,
+  black surfaces, anything beyond 4 m. Mirrors, screens and windows are closed only if they were found as objects and their outlines
+  from several photos agree; their surface is a guess from the photos, not measured. Edges seen only briefly from far away look frayed.
 - The camera sits 12 cm above the floor, pitched 15° up. Table tops and anything high up were
   seen only from below.
 - Objects are guesses: some are missed, named wrongly or found twice, and a box holds only what the

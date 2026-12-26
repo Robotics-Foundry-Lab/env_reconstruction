@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>3D view</title>
+  <!-- The robot's 3D Scans tab, shown by the page of ./envrec.sh gui. The section below, robot.css and
+       scans/ are copies from feature_manager; gui.py answers like the robot does. -->
+  <link rel="stylesheet" href="robot.css">
+  <style>
+    :root { --topbar-h: 0px; }
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    body { display: flex; flex-direction: column; }
+    #view-scans { flex: 1; height: 100%; min-height: 0; margin: 0; border: 0; border-radius: 0; }
+    /* the recording is chosen in the page around this one */
+    .scans-models, .scans-help, .map-panel-body > h3 { display: none; }
+  </style>
+  <script type="importmap">{ "imports": {
+    "three": "./vendor/three-r180/three.module.min.js", "three/addons/": "./vendor/three-r180/addons/"
+  } }</script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" hidden>
+    <symbol id="i-camera" viewBox="0 0 24 24"><path d="M4 7.5h3.5L9 5h6l1.5 2.5H20a1.5 1.5 0 0 1 1.5 1.5v9a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 18V9A1.5 1.5 0 0 1 4 7.5z"/><circle cx="12" cy="13" r="3.5"/></symbol>
+  </svg>
+  <section id="view-scans" class="map-view scans-view">
+    <div class="map-canvas scans-canvas"></div>
+    <div class="map-overlay scans-overlay" hidden>
+      <div class="map-overlay-card">
+        <strong></strong>
+        <p></p>
+        <div class="webgl-help" hidden>
+          <p>The 3D view is drawn by your browser's graphics hardware: turn on hardware
+            acceleration in the browser settings, or open the page in a normal browser instead of
+            a remote desktop.</p>
+        </div>
+      </div>
+    </div>
+    <div class="scans-object-labels"></div>
+    <div class="scans-measure-labels"></div>
+    <div class="scans-corner">
+      <div class="scans-tools scans-model-only" role="group" aria-label="Measuring tools">
+        <div class="scans-tools-row">
+          <span class="wide">Measure</span>
+          <div class="segmented">
+            <button type="button" class="scans-measure" aria-pressed="false" title="Click two points to measure their distance">Distance</button>
+            <button type="button" class="scans-area" aria-pressed="false" title="Click the corners of an area to measure it">Area</button>
+          </div>
+        </div>
+        <label class="scans-waypoints" title="Measure along any number of points instead of between two" hidden><input type="checkbox"> Waypoints</label>
+        <p class="scans-measure-value" aria-live="polite"></p>
+        <p class="scans-measure-hint"></p>
+        <div class="scans-tools-row scans-tools-actions">
+          <button type="button" class="btn scans-undo" title="Remove the last point (Backspace)" hidden>Undo<span class="wide"> corner</span></button>
+          <button type="button" class="btn scans-remove" title="Delete the selected area (Esc)" hidden>Delete<span class="wide"> area</span></button>
+          <button type="button" class="btn scans-clear" title="Clear everything measured" hidden>Reset</button>
+        </div>
+      </div>
+      <section class="scans-photos" aria-label="Photos of the selected object" hidden>
+        <header><strong></strong><span></span></header>
+        <div class="scans-photos-row"></div>
+      </section>
+      <div class="scans-progress" hidden><span></span><div class="scans-progress-bar"><i></i></div></div>
+      <div class="scans-legend" hidden aria-label="Height colours"><span></span><i></i><span></span></div>
+    </div>
+    <div class="scans-menu" role="menu" aria-label="Measurement" hidden></div>
+    <aside class="map-panel scans-panel" data-open="true">
+      <header class="map-panel-head">
+        <h2>3D Scans</h2>
+        <span class="scans-title"></span>
+        <button type="button" class="link panel-toggle">Hide</button>
+      </header>
+      <div class="map-panel-body">
+        <p class="scans-info"></p>
+        <div class="map-settings">
+          <div class="scans-row scans-model-only">Colour
+            <div class="segmented scans-color" role="group" aria-label="Colour of the points">
+              <button type="button" data-color="photo" title="Colours from the camera images">Photo</button>
+              <button type="button" data-color="height" title="Colour by height above the floor">Height</button>
+              <button type="button" data-color="distance" title="Heatmap of the distance from where you look: red is near, blue is far">Distance</button>
+              <button type="button" class="scans-scene-only" data-color="parts" title="One colour per object, wall, floor and ceiling">Parts</button>
+            </div>
+          </div>
+          <label class="range scans-model-only">Dot size <output class="scans-size-value"></output>
+            <input type="range" class="scans-size" aria-label="Size of the dots">
+          </label>
+          <label class="range scans-model-only">Shading <output class="scans-shading-value"></output>
+            <input type="range" class="scans-shading" aria-label="Darken edges and depth steps (Eye-Dome Lighting)">
+          </label>
+          <label class="range scans-model-only">Points shown <output class="scans-detail-value"></output>
+            <input type="range" class="scans-detail" aria-label="Share of the points drawn; fewer is faster on weak devices">
+          </label>
+          <label class="range">Hide above <output class="scans-cut-value"></output>
+            <input type="range" class="scans-cut" aria-label="Hide the model above this height">
+          </label>
+          <label class="range scans-model-only">Hide below <output class="scans-below-value"></output>
+            <input type="range" class="scans-below" aria-label="Hide the model below this height">
+          </label>
+          <label class="check scans-scene-only"><input type="checkbox" class="scans-show-boxes"> Show object boxes</label>
+          <label class="range scans-scene-only" title="Hide objects the detector was less sure of: boxes, list and floor plan">Min. confidence <output class="scans-sure-value"></output>
+            <input type="range" class="scans-sure" min="0" max="0.95" step="0.05" aria-label="Hide objects with a lower confidence">
+          </label>
+          <label class="check"><input type="checkbox" class="scans-show-path"> Show camera path</label>
+        </div>
+        <div class="scans-scene-only scans-found">
+          <p class="scans-room"></p>
+          <details class="scans-objects-box">
+            <summary class="scans-h scans-objects-head">Objects</summary>
+            <ul class="scans-objects"></ul>
+          </details>
+        </div>
+        <p class="maps-message scans-message" aria-live="polite"></p>
+        <h3 class="scans-h">Models</h3>
+        <ul class="maps-list scans-models"></ul>
+        <details class="scans-help">
+          <summary>Build a model on a PC</summary>
+          <p>Needs Linux (or Windows with WSL 2), Docker and an NVIDIA GPU with the NVIDIA
+            Container Toolkit. Once, in a terminal on the PC:</p>
+          <code data-template="curl -L http://{robot}/api/reconstruction/pipeline.tar.gz | tar xz &amp;&amp; cd env_reconstruction_host &amp;&amp; ./envrec.sh setup"></code>
+          <p>Then open the page that lists the recordings on this robot, builds a model from one,
+            finds the objects and uploads the result here:</p>
+          <code data-template="./envrec.sh gui --robot {robot}"></code>
+        </details>
+      </div>
+    </aside>
+    <div class="map-dock scans-dock">
+      <div class="goal-bar scans-bar">
+        <button type="button" class="link scans-dock-toggle" aria-expanded="true" title="Hide the controls">Hide</button>
+        <div class="segmented scans-mode" role="group" aria-label="Camera">
+          <button type="button" data-mode="orbit" aria-pressed="true">Orbit</button>
+          <button type="button" data-mode="fly" aria-pressed="false">Fly</button>
+        </div>
+        <button type="button" class="btn scans-top">Top<span class="wide"> view</span></button>
+        <button type="button" class="btn scans-reset">Reset<span class="wide"> view</span></button>
+        <button type="button" class="btn scans-cutbox" aria-pressed="false" title="Cut the model open with a box">Cut<span class="wide"> box</span></button>
+        <button type="button" class="btn scans-plan-open" title="Floor plan with walls and their lengths"><span class="wide">Floor plan</span><span class="narrow">Plan</span></button>
+        <button type="button" class="btn scans-shot" title="Save the view as PNG" aria-label="Screenshot"><svg class="icon narrow" aria-hidden="true"><use href="#i-camera"/></svg><span class="wide">Screenshot</span></button>
+        <label class="scans-speed" title="Speed in Fly mode (W A S D, Shift 4×) and of the camera path replay. The mouse wheel changes it while flying or replaying."><span class="wide">Speed</span>
+          <input type="range" class="scans-speed-input" aria-label="Speed for flying and replaying">
+          <output class="scans-speed-value"></output>
+        </label>
+        <div class="scans-timeline" hidden>
+          <button type="button" class="btn scans-play" aria-pressed="false" title="Replay the robot's camera path"></button>
+          <button type="button" class="btn scans-build" aria-pressed="false" title="Watch the model appear as the robot saw it" hidden></button>
+          <input type="range" class="scans-time" aria-label="Position on the camera path">
+          <output class="scans-time-value"></output>
+        </div>
+        <p class="goal-status scans-hint"></p>
+      </div>
+    </div>
+    <dialog class="scans-plan" aria-label="Floor plan">
+      <div class="scans-plan-view"></div>
+      <div class="scans-plan-actions">
+        <label class="check"><input type="checkbox" class="scans-plan-objects"> Objects</label>
+        <button type="button" class="btn primary scans-plan-save">Save as PNG</button>
+        <button type="button" class="btn scans-plan-close">Close</button>
+      </div>
+    </dialog>
+    <dialog class="scans-plan scans-photo" aria-label="Photo of the object">
+      <div class="scans-photo-view"></div>
+      <div class="scans-plan-actions">
+        <p class="scans-photo-text" aria-live="polite"></p>
+        <label class="check"><input type="checkbox" class="scans-photo-outline" checked> Outline</label>
+        <button type="button" class="btn scans-photo-back" aria-label="Previous photo">‹</button>
+        <button type="button" class="btn scans-photo-next" aria-label="Next photo">›</button>
+        <button type="button" class="btn scans-photo-close">Close</button>
+      </div>
+    </dialog>
+  </section>
+  <script type="module">
+    const root = document.getElementById('view-scans');
+    try {
+      const { ScansView } = await import('./scans/scans.js');
+      const view = new ScansView(root);
+      view.settings.model = decodeURIComponent(location.hash.slice(1));
+      view.start();
+    } catch (err) {
+      console.error(err);
+      const overlay = root.querySelector('.scans-overlay');
+      overlay.hidden = false;
+      overlay.querySelector('strong').textContent = 'The 3D view could not start';
+      overlay.querySelector('p').textContent = String(err.message || err);
+      overlay.querySelector('.webgl-help').hidden = err.code !== 'webgl';
+    }
+  </script>
+</body>
+</html>

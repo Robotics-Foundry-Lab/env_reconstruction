@@ -156,7 +156,7 @@ def analyse(args, bag: Path, model: Path):
     LOG.info('== Scene: floor, walls and objects')
     try:
         scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects,
-                  not args.no_names)
+                  not args.no_names, args.every)
     except Exception:
         scene.clear(model)
         if args.cmd == 'analyse':
@@ -185,11 +185,14 @@ def upload(args, rec_id: str, model: Path):
     files = [meta.get('web_file', 'cloud.ply')]
     if (model / 'preview.jpg').exists():
         files.append('preview.jpg')
-    files += scene_files(model)
+    only_cloud = getattr(args, 'only_cloud', False)
+    if not only_cloud:      # the robot removes the old objects when it gets a new cloud
+        files += scene_files(model)
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
     (model.parent / 'uploaded.json').write_text(json.dumps(
-        {'time': time.time(), 'robot': args.robot, 'name': meta['name']}))
+        {'time': time.time(), 'robot': args.robot, 'name': meta['name'],
+         'objects': not only_cloud}))
     LOG.info('Uploaded "%s": open the 3D Scans tab on the robot', meta['name'])
 
 
@@ -222,6 +225,8 @@ def main(argv=None):
     for sp in (bp, an):
         sp.add_argument('--objects', help='what to look for instead of the usual furniture, '
                                           'e.g. "chair,fire extinguisher,robot"')
+        sp.add_argument('--every', type=int, default=1, choices=range(1, 101), metavar='N',
+                        help='search only every Nth photo for objects: a quick, less complete result')
         sp.add_argument('--no-objects', action='store_true', help='only floor and walls')
         sp.add_argument('--no-names', action='store_true',
                         help="keep the detector's words, without the vision language model")
@@ -229,6 +234,7 @@ def main(argv=None):
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)
     up.add_argument('--name')
+    up.add_argument('--only-cloud', action='store_true', help='without the objects and their boxes')
     dl = sub.add_parser('download', help='only download a recording')
     dl.add_argument('--robot', required=True)
     dl.add_argument('--recording', required=True)

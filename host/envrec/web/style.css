@@ -48,6 +48,7 @@ input[type="range"], input[type="checkbox"], progress { accent-color: var(--acce
 #robot-state[data-tone="ok"] { color: var(--ok); }
 #robot-state[data-tone="bad"] { color: var(--bad); }
 main { flex: 1; min-height: 0; display: flex; }
+#robot-view { flex: 1; min-height: 0; width: 100%; border: 0; }
 
 .steps { flex: none; width: 306px; overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; border-right: 1px solid var(--border); background: var(--surface); }
 #steps { display: flex; flex-direction: column; gap: 4px; }
@@ -75,8 +76,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .step-body dl { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 0; }
 .step-body dt { color: var(--muted); }
 .step-body dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
-.all { display: flex; gap: 8px; }
-.all .primary { flex: 1; }
+.all { display: flex; flex-wrap: wrap; gap: 8px; }
+.all .primary, #quick { flex: 1 0 100%; }
 #message { color: var(--bad); font-size: 13px; overflow-wrap: anywhere; }
 #message:empty { display: none; }
 

@@ -27,9 +27,10 @@ import numpy as np
 from scipy.signal import fftconvolve
 from scipy.spatial import cKDTree
 
-from .bagdata import Recording
+from .bagdata import nearer, Recording
 from .geometry import invert, visited
 from .path import camera_path, posed_photos, _inv, solve_graph
+from .refine import refine
 
 LOG = logging.getLogger('envrec.merge')
 VOXEL = 0.04            # m, of the coarse maps
@@ -401,14 +402,23 @@ def run(work: Path, folder: Path, ids: List[str]):
     ids = sorted(set(ids))
     if len(ids) < 2:
         raise SystemExit('Choose at least two recordings to merge')
-    scans = []
+    scans, read = [], []
     for k, name in enumerate(ids):
         LOG.info('== Reading %s (%d of %d)', name, k + 1, len(ids))
         rec = Recording(work / name / 'bag')
-        if scans and not same_camera(scans[0].rec, rec):
+        if read and not same_camera(read[0][0], rec):
             raise SystemExit(f'{name} was recorded with another depth camera or resolution than {ids[0]}')
-        nodes, poses, _ = camera_path(rec)
-        scans.append(Scan(rec, nodes, poses, posed_photos(rec, nodes, poses)))
+        nodes, poses, loops = camera_path(rec)
+        read.append((rec, nodes, poses, loops, *refine(rec, nodes, poses)))
+    # the same camera has the same error; without the path of the SLAM it can't be told
+    sure = [x for x in read if x[3]]
+    error = float(np.median([x[5] for x in sure or read]))
+    for name, (rec, nodes, poses, _, fitted, own) in zip(ids, read):
+        if abs(own - error) > 0.001:
+            LOG.info('%s again with %.1f cm at 1 m, as in the other recordings', name, 100 * error)
+            fitted, _ = refine(rec, nodes, poses, error=error)
+        rec.depth_error = error
+        scans.append(Scan(rec, nodes, fitted, posed_photos(rec, nodes, fitted)))
     edges = []
     for a in range(len(ids)):
         for b in range(a + 1, len(ids)):
@@ -473,7 +483,7 @@ def run(work: Path, folder: Path, ids: List[str]):
         [np.array(COLORS[k % len(COLORS)]) * (0.45 + 0.55 * np.abs(s.n @ light))[:, None]
          for k, s in enumerate(final)]))
     state = json.loads((folder / 'merge.json').read_text()) if (folder / 'merge.json').exists() else {}
-    state.update(sources=ids, left_out=left, recordings=[
+    state.update(sources=ids, left_out=left, depth_error=round(error, 5), recordings=[
         {'id': ids[i], 'color': COLORS[k % len(COLORS)],
          'T': np.round(frames[i], 6).tolist(), 'stamps': [n['stamp'] for n in scans[i].nodes],
          'poses': np.round(poses[k], 6).tolist()} for k, i in enumerate(use)],
@@ -508,6 +518,8 @@ class Merged:
                       for r in data['recordings']]
         self.frames = [np.array(r['T']) for r in data['recordings']]
         self.solved = [(r['stamps'], np.array(r['poses'])) for r in data['recordings']]
+        self.depth_error = 0.0
+        self.known_error = data.get('depth_error')      # merged by an older version: not known
         first = self.parts[0]
         self.depth_info, self.color_info = first.depth_info, first.color_info
         self.size, self.K, self.fixed = first.size, first.K, first.fixed
@@ -540,7 +552,8 @@ class Merged:
 
     def depth_images(self, stamps) -> Iterator[Tuple[float, np.ndarray]]:
         for rec, (mine, _) in zip(self.parts, self.solved):
-            yield from rec.depth_images(set(mine).intersection(stamps))
+            for stamp, depth in rec.depth_images(set(mine).intersection(stamps)):
+                yield stamp, nearer(depth, self.depth_error)
 
     @staticmethod
     def decode_photo(jpeg: Photo) -> np.ndarray:

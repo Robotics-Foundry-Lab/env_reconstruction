@@ -114,7 +114,8 @@ export function shuffle({ positions, colors, count, segments, seen }) {
   }
 }
 
-export const COLOR_MODES = { photo: 0, height: 1, parts: 2 };
+const REACH = 5;                // m, at least so far go the colours for the distance
+export const COLOR_MODES = { photo: 0, height: 1, parts: 2, distance: 3 };
 // Segments of the scene analysis: the first are parts of the room, objects come after them
 export const PARTS = { other: 0, floor: 1, wall: 2, ceiling: 3 };
 export const FIRST_OBJECT = 10;
@@ -127,7 +128,7 @@ const POINT_VERTEX = /* glsl */ `
   uniform float uMinPx;
   attribute float segment;
   attribute float seen;    // 0..1 along the camera path
-  uniform int uMode;       // 0 photo, 1 height, 2 parts and objects
+  uniform int uMode;       // 0 photo, 1 height, 2 parts and objects, 3 distance from the camera
   uniform sampler2D uPalette;
   uniform float uSelected; // segment that stands out, -1: none
   uniform float uSeen;     // show what was seen up to here, above 1: all
@@ -135,6 +136,7 @@ const POINT_VERTEX = /* glsl */ `
   uniform vec3 uBoxHalf;   // half its size in x y, 0: off
   uniform vec2 uBoxZ;
   uniform vec2 uRamp;      // heights of the colour ramp
+  uniform vec2 uReach;     // distances of the colour ramp
   uniform vec2 uClip;      // visible heights
   varying vec3 vColor;
 
@@ -166,6 +168,11 @@ const POINT_VERTEX = /* glsl */ `
     gl_Position = projectionMatrix * mv;
     gl_PointSize = clamp(uSize * uScale / max(-mv.z, 1e-3), uMinPx, 96.0);
     vColor = uMode == 1 ? turbo((world.z - uRamp.x) / max(uRamp.y - uRamp.x, 1e-3)) : rgb;
+    if (uMode == 3) {
+      // red is near. A bit of the photo's brightness stays, or surfaces would look flat
+      vColor = turbo(1.0 - (distance(world.xyz, cameraPosition) - uReach.x) / max(uReach.y - uReach.x, 1e-3));
+      vColor *= 0.75 + 0.35 * dot(rgb, vec3(0.3, 0.59, 0.11));
+    }
     if (uMode == 2) {
       // the photo's brightness stays a little, or surfaces would look flat
       vec3 part = texture2D(uPalette, vec2((mod(segment, ${PALETTE}.0) + 0.5) / ${PALETTE}.0, 0.5)).rgb;
@@ -269,6 +276,7 @@ export class PointCloud {
         uMinPx: { value: 1.5 },
         uMode: { value: 0 },
         uRamp: { value: new THREE.Vector2(0, 2.5) },
+        uReach: { value: new THREE.Vector2(0, REACH) },
         uClip: { value: new THREE.Vector2(-1e9, 1e9) },
         uPalette: { value: palette() },
         uSelected: { value: -1 },
@@ -334,6 +342,15 @@ export class PointCloud {
   updateScale(camera, bufferHeight, pixelRatio) {
     this.material.uniforms.uScale.value = bufferHeight / (2 * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
     this.material.uniforms.uMinPx.value = 1.5 * pixelRatio;
+  }
+
+  // per frame: nearest and farthest distance of the colour ramp from the camera. Inside the model always
+  // the same, so that a colour keeps its meaning on the way; from outside it starts at the model
+  updateReach(camera) {
+    const { x, y, z } = camera.position, { min, max } = this.box;
+    const far = Math.hypot(Math.max(max.x - x, x - min.x), Math.max(max.y - y, y - min.y), Math.max(max.z - z, z - min.z));
+    const lo = this.box.distanceToPoint(camera.position);
+    return this.material.uniforms.uReach.value.set(lo, Math.max(lo + 0.5, Math.min(far, lo + Math.max(REACH, lo))));
   }
 
   // The visible point at a pixel, see pickIndex. null: none

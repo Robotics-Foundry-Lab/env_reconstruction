@@ -47,6 +47,8 @@ const LOOKS = {
   upload: { cloud: true, color: 'photo', boxes: true, paths: [] },
 };
 const runAll = () => [current()?.merged ? 'match' : 'download', 'path', 'cloud', 'objects'];
+// The fastest way to the robot: without the objects. The point cloud computes the path itself
+const quickUpload = () => [...[current()?.merged ? 'match' : 'download', 'cloud'].filter((s) => !current().done[s]), 'upload'];
 
 const state = {
   recordings: [], robot: '', rec: null, step: 'download', look: { ...LOOKS.download },
@@ -56,7 +58,8 @@ const state = {
   names: {}, deleted: [], undo: [], selected: null, sure: 0, renaming: null,
   open: new Set(), folded: false,   // kinds of objects unfolded in the list; the list minimized
   finds: [], given: [], photo: null, findView: 'photos',
-  options: { voxel: 0.02, max_depth: 4, objects: '', names: true, name: null },
+  options: { voxel: 0.02, max_depth: 4, objects: '', names: true, every: 1, name: null, with_objects: true },
+  page: 'steps',
 };
 
 let viewer = null;
@@ -251,9 +254,9 @@ function stepFact({ id }, how) {
     case 'match': return rec.done.match ? `${rec.merged.recordings.length} of ${rec.merged.sources.length} scans fit together` : `${rec.merged.sources.length} scans`;
     case 'path': return rec.done.path ? (state.path ? `${state.path.length.toFixed(1)} m` : 'Done') : rec.done.cloud ? 'Compute it again to see it' : 'Join odometry and loop closures';
     case 'cloud': return rec.done.cloud ? `${(rec.meta.points / 1e6).toFixed(2)} M dots, ${cm(rec.meta.voxel)} apart` : 'Fuse the depth images';
-    case 'objects': return rec.done.objects ? `${state.scene?.objects.length ?? ''} objects, ${state.scene?.walls.length ?? ''} walls` : 'Floor, walls, objects';
+    case 'objects': return rec.done.objects ? `${state.scene?.objects.length ?? ''} objects, ${state.scene?.walls.length ?? ''} walls${state.scene?.every > 1 ? `, from 1 in ${state.scene.every} photos` : ''}` : 'Floor, walls, objects';
     case 'check': return rec.done.objects ? (how === 'done' ? `${objects} left, ${state.deleted.length} deleted, ${Object.keys(state.names).length} renamed` : 'Rename or delete') : 'After finding the objects';
-    default: return rec.uploaded ? (rec.uploaded.changed ? 'Changed since the last upload' : `On the robot as “${rec.uploaded.name}”`) : 'Not uploaded';
+    default: return rec.uploaded ? (rec.uploaded.changed ? 'Changed since the last upload' : `On the robot as “${rec.uploaded.name}”${rec.done.objects && rec.uploaded.objects === false ? ', only the dots' : ''}`) : 'Not uploaded';
   }
 }
 
@@ -276,6 +279,20 @@ function field(label, key, attributes = {}, wide = false) {
   row.append(input);
   return row;
 }
+
+function choice(label, key, options) {
+  const row = el('label', '', label);
+  const select = el('select');
+  select.name = key;
+  for (const [value, text] of options) select.append(Object.assign(el('option', '', text), { value }));
+  select.value = state.options[key];
+  select.addEventListener('change', () => { state.options[key] = Number(select.value); select.blur(); render(); });
+  row.append(select);
+  return row;
+}
+
+// How complete a search of only some photos was, compared with all of them (two flats)
+const QUICK = { 2: 'Takes about half as long and misses few objects.', 3: 'Misses some of the small objects.', 5: 'Finds about 8 of 10 objects in under half the time.', 10: 'For a first look: finds about half of the objects, with less exact boxes.' };
 
 function stepBody({ id }) {
   const rec = current();
@@ -324,12 +341,15 @@ function stepBody({ id }) {
     case 'cloud': return [say('NVBLOX fuses the depth images along the corrected path; the photos give the colours.'),
       field('Dot spacing in m', 'voxel', { type: 'number', min: 0.01, max: 0.1, step: 0.005 }), field('Use depth up to, in m', 'max_depth', { type: 'number', min: 1, max: 10, step: 0.5 }),
       ...(rec.done.cloud ? [facts([['Depth images', rec.meta.depth_images], ['Photos', rec.meta.images], ['Poses', rec.meta.poses]])] : [])];
-    case 'objects': return [say('Finds and outlines objects in each photo, joins them in 3D, names them and fits the boxes. Takes about 6 minutes for a room.'),
+    case 'objects': return [say('Finds and outlines objects in each photo, joins them in 3D, names them and fits the boxes. Takes about 7 minutes for a flat.'),
+      choice('Photos to search', 'every', [[1, 'All'], [2, 'Every 2nd'], [3, 'Every 3rd'], [5, 'Every 5th'], [10, 'Every 10th']]),
+      ...(QUICK[state.options.every] ? [say(QUICK[state.options.every])] : []),
       field('Only look for (English, with commas)', 'objects', { placeholder: 'everything usual' }, true), field('Check the names with the language model', 'names', { type: 'checkbox' })];
     case 'check': return [say(rec.done.objects ? 'Select an object on the right or in the model. Changes are saved at once and can be undone; the robot gets them with the next upload.' : 'Find the objects first.')];
     default: {
       const out = [field('Name on the robot', 'name', { placeholder: rec.name, maxLength: 60 }, true),
-        say(state.robot ? `Goes to ${state.robot} with the photos of the objects that are left. A model of the same name there is replaced.` : 'Enter the address of the robot at the top.')];
+        ...(rec.done.objects ? [field('With the objects: boxes, names, photos', 'with_objects', { type: 'checkbox' })] : []),
+        say(state.robot ? `Goes to ${state.robot}. A model of the same name there is replaced, with its objects.` : 'Enter the address of the robot at the top.')];
       if (rec.uploaded && state.robot) {
         const link = el('a', '', 'Open the 3D Scans tab');
         Object.assign(link, { href: `http://${rec.uploaded.robot}/#scans`, target: '_blank', rel: 'noopener' });
@@ -344,7 +364,7 @@ function render() {
   const rec = current();
   const focus = document.activeElement?.closest('#steps') && document.activeElement;
   // don't replace a field while someone types in it
-  if (!(focus && focus.matches('input'))) {
+  if (!(focus && focus.matches('input, select'))) {
     const at = focus && [...$('#steps').querySelectorAll('button')].indexOf(focus);
     $('#steps').replaceChildren(...steps().map((step, i) => {
       const how = stepState(step);
@@ -378,12 +398,42 @@ function render() {
   const all = runAll();
   const missing = rec ? all.filter((s) => !rec.done[s]) : [];
   $('#run-all').hidden = busy() || !missing.length;
-  $('#run-all').textContent = missing.length === all.length ? 'Run all steps' : `Run the ${missing.length > 1 ? `${missing.length} missing steps` : 'missing step'}`;
+  // says what comes out; the steps before it that are missing run too
+  $('#run-all').textContent = missing.includes('cloud') ? 'Build and find objects' : steps().find((s) => s.job === missing.at(-1))?.run ?? '';
   $('#run-all').disabled = missing.includes('download') && !rec?.on_robot;
+  // with objects, or once it is on the robot, the step Upload has the choice
+  $('#quick').hidden = busy() || !rec || rec.done.objects || rec.done.upload;
+  if (!$('#quick').hidden) {
+    $('#quick').textContent = rec.done.cloud ? 'Upload now, without objects' : 'Build and upload, without objects';
+    $('#quick').disabled = !state.robot || (!rec.merged && !rec.done.download && !rec.on_robot);
+  }
   $('#cancel').hidden = !busy();
   $('#merge-open').disabled = busy();
   renderView();
   renderObjects();
+  renderPage();
+}
+
+// The steps, or the robot's 3D view of the result (view.html). It is only there while it is shown: a
+// large cloud takes a lot of memory
+function renderPage() {
+  const rec = current();
+  const ready = Boolean(rec?.done.cloud);
+  const on = state.page === 'view' && ready;
+  for (const b of $('#page').children) {
+    b.setAttribute('aria-pressed', String((b.dataset.page === 'view') === on));
+    if (b.dataset.page === 'view') b.disabled = !ready;
+  }
+  $('main').hidden = on;
+  const frame = $('#robot-view');
+  frame.hidden = !on;
+  // while a step writes the files they may not fit together
+  if (on && busyHere() && ['cloud', 'objects'].includes(state.job.step)) return;
+  const wanted = on ? `${rec.id} ${rec.version.cloud} ${rec.done.objects ? rec.version.objects : 0}` : '';
+  if (frame.dataset.shows === wanted || (!on && !frame.dataset.shows)) return;
+  frame.dataset.shows = wanted;
+  // a new address each time, or the browser would only jump to the new #...
+  frame.src = on ? `view.html?${encodeURIComponent(wanted)}#${encodeURIComponent(rec.id)}` : 'about:blank';
 }
 
 function open(id) {
@@ -457,7 +507,7 @@ async function removeMerge() {
   }
 }
 
-async function run(steps) {
+async function run(steps, options = {}) {
   const rec = current();
   const edits = state.deleted.length + Object.keys(state.names).length;
   if (steps.some((s) => ['match', 'cloud', 'objects'].includes(s)) && rec.done.objects) {
@@ -467,7 +517,7 @@ async function run(steps) {
   message('');
   try {
     await saved;
-    await ask('api/run', { recording: state.rec, steps, options: { ...state.options, name: state.options.name || rec.name } });
+    await ask('api/run', { recording: state.rec, steps, options: { ...state.options, ...options, name: state.options.name || rec.name } });
     if (steps.includes('objects')) Object.assign(state, { finds: [], given: [], photo: null });
     state.follow = true;
     await poll();
@@ -919,7 +969,18 @@ $('#robot').addEventListener('submit', async (e) => {
     message(err.message);
   }
 });
+for (const b of $('#page').children) {
+  b.addEventListener('click', async () => {
+    try {
+      await saved;                    // renamed or deleted just now
+    } catch { /* shown already */ }
+    state.page = b.dataset.page;
+    render();
+  });
+}
+$('#robot-view').addEventListener('load', (e) => { if (!e.target.hidden) e.target.contentWindow.focus(); }); // W A S D
 $('#run-all').addEventListener('click', () => run(runAll().filter((s) => !current().done[s])));
+$('#quick').addEventListener('click', () => run(quickUpload(), { with_objects: false }));
 $('#merge-open').addEventListener('click', chooseMerge);
 $('#merge form').addEventListener('submit', startMerge);
 $('#merge [data-close]').addEventListener('click', () => $('#merge').close());
@@ -959,7 +1020,7 @@ $('#photo').addEventListener('keydown', (e) => {
 if (viewer) viewer.onPick = (segment) => { if (['check', 'upload'].includes(state.step)) select(segment); };
 
 window.addEventListener('keydown', (e) => {
-  if ($('#photo').open || $('#merge').open || $('#objects').hidden || $('#side').hidden || e.target.matches?.('input:not([type="checkbox"]):not([type="range"]), select')) return;
+  if ($('main').hidden || $('#photo').open || $('#merge').open || $('#objects').hidden || $('#side').hidden || e.target.matches?.('input:not([type="checkbox"]):not([type="range"]), select')) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.target.matches?.('input[type="range"]')) return;
   const shown = groupObjects(kept().filter(isSure)).flatMap((g) => g.objects); // as listed

@@ -28,6 +28,8 @@ from .bagdata import open_recording, Recording
 from .export import write_cloud
 from .geometry import invert, Near
 from .path import camera_path, parts_of, posed_photos, save_path
+from .refine import refine
+from .thin import thin_parts
 
 LOG = logging.getLogger('envrec.dots')
 CELL = 4.0              # m, the map moves between GPU and main memory in squares of this size
@@ -238,9 +240,29 @@ def visible_depth(world: World, T: np.ndarray, K: np.ndarray, w: int, h: int) ->
                               SEE, 200).to('cuda').reshape(h, w)
 
 
+def cover(zmap: torch.Tensor, q: torch.Tensor, T: np.ndarray, K: np.ndarray, voxel: float):
+    """Draws dots that NVBLOX's map doesn't have into a depth image of it."""
+    h, w = zmap.shape
+    W = tensor(invert(T))
+    c = q @ W[:3, :3].T + W[:3, 3]
+    c = c[c[:, 2] > 0.15]
+    z = c[:, 2]
+    u, v = c[:, 0] / z * K[0, 0] + K[0, 2], c[:, 1] / z * K[1, 1] + K[1, 2]
+    radius = (0.5 * voxel * K[0, 0] / z).round().clamp(max=8)
+    out = torch.where(zmap > 0, zmap, torch.inf).flatten()
+    most = int(radius.max()) if len(z) else -1
+    for a in range(-most, most + 1):
+        for b in range(-most, most + 1):
+            x, y = (u + a).long(), (v + b).long()
+            ok = (radius >= max(abs(a), abs(b))) & (x >= 0) & (x < w) & (y >= 0) & (y < h)
+            out.scatter_reduce_(0, y[ok] * w + x[ok], z[ok], 'amin')
+    return torch.where(torch.isfinite(out), out, 0).reshape(h, w)
+
+
 def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n: np.ndarray,
-             best: int = 4):
+             best: int = 4, extra: int = 0):
     """Blends the best few photos per point: sharp, close, seen from the front, not hidden.
+    extra: so many points at the end are not in NVBLOX's map.
     Returns colours and a mask of the points that any photo sees."""
     w, h = rec.size
     K = rec.K
@@ -260,6 +282,8 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
         T = f['T']
         zmap = visible_depth(world, T, half, w // 2, h // 2)
         some = near(T[:3, 3], SEE + 0.5)
+        if extra:
+            zmap = cover(zmap, tensor(p[some[some >= len(p) - extra]]), T, half, world.voxel)
         if not len(some):
             continue
         pt, nt = tensor(p[some]), tensor(n[some])
@@ -274,7 +298,10 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
         ok = torch.nonzero(ok)[:, 0]
         u, v, z, cos = u[ok], v[ok], z[ok], cos[ok]
         s = min(f['sharpness'] / ref, 2.0) ** 2 * cos / z.clamp(min=0.5)
-        img = torch.tensor(rec.decode_photo(f['jpeg']), device='cuda').permute(2, 0, 1)[None]
+        image = rec.decode_photo(f['jpeg'])
+        if np.percentile(image, 95) < 40:       # the camera's exposure had not settled yet
+            continue
+        img = torch.tensor(image, device='cuda').permute(2, 0, 1)[None]
         grid = torch.stack([(u + 0.5) / w * 2 - 1, (v + 0.5) / h * 2 - 1], 1)[None, None]
         c = F.grid_sample(img.float() / 255, grid, align_corners=False)[0, :, 0].T
         at, s, c = torch.from_numpy(some)[ok.cpu()], s.cpu(), c.cpu()
@@ -306,6 +333,27 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
     return rgb.numpy(), seen.any(1).numpy()
 
 
+def borrow(p: np.ndarray, n: np.ndarray, rgb: np.ndarray, seen: np.ndarray, extra: int, voxel: float):
+    """Colours for the dots without a photo: the depth camera sees more than the colour camera, above all
+    below it. They look like what is next to them. Without that close by they are left out; not so the
+    floor and the extra dots at the end, which are thin things: the lower part of a leg is a leg too."""
+    level = (np.abs(n[:, 2]) > 0.9) & (np.abs(p[:, 2]) < 0.1)
+    thin = np.arange(len(p)) >= len(p) - extra
+    rgb, ok = rgb.copy(), seen.copy()
+    for mine, reach, count in ((level, np.inf, 150), (thin & ~level, 0.6, 5), (~thin & ~level, max(0.08, 2 * voxel), 1)):
+        have, need = np.nonzero(mine & seen)[0], np.nonzero(mine & ~seen)[0]
+        if len(have) < count or not len(need):
+            continue
+        away, j = cKDTree(p[have]).query(p[need], k=count, distance_upper_bound=reach, workers=-1)
+        away, j = away.reshape(len(need), -1), j.reshape(len(need), -1)
+        close = np.isfinite(away)
+        some = close.any(1)
+        color = np.where(close[..., None], rgb[have][np.where(close, j, 0)], np.nan)[some]
+        rgb[need[some]] = np.nanmedian(color, axis=1)
+        ok[need[some]] = True
+    return ok, rgb
+
+
 def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 800, h: int = 450):
     """Picture for the list of models: the scan from above without the ceiling, x to the right."""
     low = p[:, 2] < 1.5
@@ -328,10 +376,13 @@ def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 8
 
 
 def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
-          max_speed_deg: float = 45.0) -> Dict:
+          max_speed_deg: float = 45.0, fit: bool = True) -> Dict:
     t0 = time.time()
     rec = open_recording(bag)
     nodes, poses, loops = camera_path(rec)
+    if fit:
+        poses, rec.depth_error = refine(rec, nodes, poses, parts_of(rec),
+                                        getattr(rec, 'known_error', None))
     use = [i for i, n in enumerate(nodes) if n['speed'] <= max_speed_deg]
     LOG.info('%d of %d depth images used (the others: robot turned faster than %.0f deg/s)',
              len(use), len(nodes), max_speed_deg)
@@ -351,23 +402,28 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     ok = drop_small(np.floor(p / voxel).astype(int), max(20, int(0.02 / voxel ** 2)))
     p, n, height = p[ok], n[ok], height[ok]
 
+    # table legs and other thin things, which NVBLOX averages away
+    world.free()
+    thin, way = thin_parts(rec, [nodes[i] for i in use], poses[use], p, n, voxel, max_depth)
+    p, n = np.concatenate([p, thin]), np.concatenate([n, way])
+    height = np.concatenate([height, np.zeros(len(thin))])
+
     photos = posed_photos(rec, nodes, poses)
     # looked up on the surface itself, or the floor would hide its own dots
-    rgb, seen = colorize(rec, photos, world, p - height[:, None] * n, n)
+    rgb, seen = colorize(rec, photos, world, p - height[:, None] * n, n, extra=len(thin))
     if not seen.any():
         raise RuntimeError('No photo sees the scanned surface')
-    # dots without a photo take the colour of the next dot, if there is one close by
-    dist, j = cKDTree(p[seen]).query(p, distance_upper_bound=max(0.08, 2 * voxel),
-                                    workers=-1)
-    ok = np.isfinite(dist)
-    p, rgb = p[ok].astype(np.float32), rgb[seen][j[ok]]
+    ok, rgb = borrow(p, n, rgb, seen, len(thin), voxel)
+    p, rgb = p[ok].astype(np.float32), rgb[ok]
 
     out.mkdir(parents=True, exist_ok=True)
+    (out / 'cloud_nvblox.ply').unlink(missing_ok=True)      # of an earlier build, see scene.py
     write_cloud(out / 'cloud.ply', p, rgb)
     preview(p, rgb, voxel, out / 'preview.jpg')
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
          for n, T in zip(nodes, poses)]))
+    (out / 'camera.json').write_text(json.dumps({'depth_error': round(rec.depth_error, 5)}))
     save_path(out / 'path.json', nodes, poses, loops, parts_of(rec))
     LOG.info('%d dots, %.0f mm apart, %.1f min', len(p), 1000 * voxel, (time.time() - t0) / 60)
     return {'points': p, 'cameras': [f['T'] for f in photos], 'frame': rec.fixed, 'loops': loops,

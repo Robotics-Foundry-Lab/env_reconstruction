@@ -34,37 +34,49 @@ def _inv(T: np.ndarray) -> np.ndarray:
     return out
 
 
+def errors(T: np.ndarray, i, j, Zi: np.ndarray):
+    """How far T_i_j is from the measured Z (Zi: its inverse), [m,6] in m and rad, and how that changes
+    when pose i and pose j move in their own frame."""
+    m = len(i)
+    E = Zi @ _inv(T[i]) @ T[j]
+    A = _inv(T[j]) @ T[i]                                     # adjoint: motion of i seen from j
+    R, t = A[:, :3, :3], A[:, :3, 3]
+    S = np.zeros((m, 3, 3))
+    S[:, 0, 1], S[:, 0, 2], S[:, 1, 2] = -t[:, 2], t[:, 1], -t[:, 0]
+    S -= S.transpose(0, 2, 1)
+    Ad = np.zeros((m, 6, 6))
+    Ad[:, :3, :3], Ad[:, 3:, 3:], Ad[:, :3, 3:] = R, R, S @ R
+    Jj = np.zeros((m, 6, 6))
+    Jj[:, :3, :3], Jj[:, 3:, 3:] = E[:, :3, :3], np.eye(3)    # translation error is in Z's frame
+    return _log(E), -Jj @ Ad, Jj
+
+
+def moved_by(T: np.ndarray, x: np.ndarray) -> np.ndarray:
+    """Poses after a small motion x [n,6] in their own frame."""
+    T = T.copy()
+    T[:, :3, 3] += np.einsum('nij,nj->ni', T[:, :3, :3], x[:, :3])
+    T[:, :3, :3] = T[:, :3, :3] @ Rotation.from_rotvec(x[:, 3:]).as_matrix()
+    return T
+
+
 def solve_graph(T: np.ndarray, i, j, Z, sigma, iterations: int = 20):
     """Pose graph. Z[k] is the measured T_i_j, sigma [k,2] its error in m and rad."""
     n, m = len(T), len(i)
-    T, Zi = T.copy(), _inv(Z)
+    Zi = _inv(Z)
     W = np.repeat(1 / sigma, 3, axis=1)
+    row = np.arange(6 * m).reshape(m, 6)
+    rows = np.broadcast_to(row[:, :, None], (m, 6, 6))
+    ci = np.broadcast_to((6 * i[:, None] + np.arange(6))[:, None], (m, 6, 6))
+    cj = np.broadcast_to((6 * j[:, None] + np.arange(6))[:, None], (m, 6, 6))
     for _ in range(iterations):
-        E = Zi @ _inv(T[i]) @ T[j]
-        r = _log(E) * W
-        A = _inv(T[j]) @ T[i]                                 # adjoint: motion of i seen from j
-        R, t = A[:, :3, :3], A[:, :3, 3]
-        S = np.zeros((m, 3, 3))
-        S[:, 0, 1], S[:, 0, 2], S[:, 1, 2] = -t[:, 2], t[:, 1], -t[:, 0]
-        S -= S.transpose(0, 2, 1)
-        Ad = np.zeros((m, 6, 6))
-        Ad[:, :3, :3], Ad[:, 3:, 3:], Ad[:, :3, 3:] = R, R, S @ R
-        Rz = E[:, :3, :3]                                     # translation error is in Z's frame
-        Jj = np.zeros((m, 6, 6))
-        Jj[:, :3, :3], Jj[:, 3:, 3:] = Rz, np.eye(3)
-        Jj = Jj * W[:, :, None]
-        Ji = -Jj @ Ad
-        row = np.arange(6 * m).reshape(m, 6)
-        rows = np.broadcast_to(row[:, :, None], (m, 6, 6))
-        ci = np.broadcast_to((6 * i[:, None] + np.arange(6))[:, None], (m, 6, 6))
-        cj = np.broadcast_to((6 * j[:, None] + np.arange(6))[:, None], (m, 6, 6))
+        r, Ji, Jj = errors(T, i, j, Zi)
+        r, Ji, Jj = r * W, Ji * W[:, :, None], Jj * W[:, :, None]
         J = sparse.csr_matrix((np.r_[Ji.ravel(), Jj.ravel()],
                                (np.r_[rows.ravel(), rows.ravel()], np.r_[ci.ravel(), cj.ravel()])),
                               shape=(6 * m, 6 * n))
         H = J.T @ J + sparse.diags(np.r_[np.full(6, 1e8), np.full(6 * n - 6, 1e-6)])
         x = -spsolve(H.tocsc(), J.T @ r.ravel()).reshape(n, 6)
-        T[:, :3, 3] += np.einsum('nij,nj->ni', T[:, :3, :3], x[:, :3])
-        T[:, :3, :3] = T[:, :3, :3] @ Rotation.from_rotvec(x[:, 3:]).as_matrix()
+        T = moved_by(T, x)
         if np.abs(x).max() < 1e-5:
             break
     return T
@@ -153,6 +165,19 @@ def camera_path(rec: Recording) -> Tuple[List[Dict], np.ndarray, bool]:
     LOG.warning('This recording has no SLAM trajectory (Lidar SLAM off, or an old recorder): '
                 'using the live path, which jumps when a loop closes')
     return nodes, np.array([n['live'] for n in nodes]), False
+
+
+def built_path(rec: Recording, model: Path) -> Tuple[List[Dict], np.ndarray]:
+    """Depth images and their poses as this model was built with them."""
+    nodes, poses, _ = camera_path(rec)
+    file, camera = model / 'trajectory.json', model / 'camera.json'
+    if file.exists():
+        built = {x['stamp']: x['T_map_depth'] for x in json.loads(file.read_text())}
+        if all(n['stamp'] in built for n in nodes):
+            poses = np.array([built[n['stamp']] for n in nodes])
+            if camera.exists():
+                rec.depth_error = json.loads(camera.read_text())['depth_error']
+    return nodes, poses
 
 
 def save_path(file: Path, nodes: List[Dict], poses: np.ndarray, loops: bool, parts: List[int] = None):

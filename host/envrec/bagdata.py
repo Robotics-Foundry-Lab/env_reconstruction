@@ -28,6 +28,12 @@ def stamp_of(msg) -> float:
     return msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9
 
 
+def nearer(depth, error: float):
+    """Distances without the error of a stereo camera, which grows with their square: it measures
+    error * z^2 too far. See refine.py, which finds it."""
+    return depth / (1 + error * depth) if error else depth
+
+
 def open_bag(bag: Path) -> AnyReader:
     return AnyReader([bag], default_typestore=get_typestore(Stores.ROS2_HUMBLE))
 
@@ -56,6 +62,7 @@ class Recording:
         self.min_turn = np.radians(min_turn_deg)
         self.max_photos = max_photos
         self.window = window
+        self.depth_error = 0.0      # 1/m, see nearer()
         self.tf = TfBuffer()
         self.color_info = None
         self.depth_info = None
@@ -148,7 +155,7 @@ class Recording:
                 if stamp_of(msg) in wanted:
                     depth = self.decode_depth(msg)
                     if depth is not None:
-                        yield stamp_of(msg), depth
+                        yield stamp_of(msg), nearer(depth, self.depth_error)
 
     @staticmethod
     def decode_depth(msg) -> Optional[np.ndarray]:

@@ -14,6 +14,9 @@
   <header class="top">
     <h1>Environment Reconstruction</h1>
     <label>Recording <select id="recording"></select></label>
+    <div class="segmented" id="page" role="group" aria-label="Page">
+      <button type="button" data-page="steps">Steps</button><button type="button" data-page="view" title="The 3D view of the robot: fly through, measure, cut, floor plan, replay">3D view</button>
+    </div>
     <button type="button" class="btn" id="merge-open" title="Build one model from several recordings of the same place">Merge scans…</button>
     <form id="robot"><label>Robot <input name="address" placeholder="192.168.0.15:8080" autocomplete="off" spellcheck="false"></label>
       <button class="btn">Connect</button><span id="robot-state" role="status"></span></form>
@@ -21,7 +24,7 @@
   <main>
     <nav class="steps" aria-label="Steps">
       <ol id="steps"></ol>
-      <div class="all"><button type="button" class="btn primary" id="run-all"></button><button type="button" class="btn danger" id="cancel" hidden>Stop</button></div>
+      <div class="all"><button type="button" class="btn primary" id="run-all"></button><button type="button" class="btn" id="quick" title="Skips the search for objects, which takes most of the time. You can find them later and upload again"></button><button type="button" class="btn danger" id="cancel" hidden>Stop</button></div>
       <p id="message" role="alert"></p>
     </nav>
     <section class="stage">
@@ -79,6 +82,7 @@
       </div>
     </aside>
   </main>
+  <iframe id="robot-view" title="3D view" hidden></iframe>
   <dialog class="merge" id="merge" aria-labelledby="merge-title">
     <form method="dialog">
       <h2 id="merge-title">Merge scans</h2>

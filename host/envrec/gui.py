@@ -180,7 +180,8 @@ class Gui:
         uploaded = None
         try:
             uploaded = json.loads((folder / 'uploaded.json').read_text())
-            files = [model / f for f in ('cloud.ply', 'scene.json') if (model / f).exists()]
+            files = [model / f for f in ('cloud.ply', 'scene.json')
+                     if (model / f).exists() and (f == 'cloud.ply' or uploaded.get('objects', True))]
             uploaded['changed'] = any(f.stat().st_mtime > uploaded['time'] for f in files)
         except (OSError, ValueError):
             pass
@@ -281,6 +282,8 @@ class Gui:
                 if not self.robot:
                     raise Refused(400, 'Enter the address of the robot first')
                 commands[step] = [step, f'--robot={self.robot}', this, *(named if step == 'upload' else [])]
+                if step == 'upload' and options.get('with_objects') is False:
+                    commands[step].append('--only-cloud')
             elif step == 'match':
                 merged = self.merged(self.work / rec)
                 if not merged:
@@ -296,7 +299,8 @@ class Gui:
             else:
                 words = ','.join(w.strip() for w in str(options.get('objects') or '').split(',') if w.strip())
                 commands[step] = ['analyse', this, *([f'--objects={words}'] if words else []),
-                                  *(['--no-names'] if options.get('names') is False else [])]
+                                  *(['--no-names'] if options.get('names') is False else []),
+                                  f'--every={int(number(options.get("every", 1), 1, 100, "Photos"))}']
         self.jobs.start(rec, commands)
 
     def edit(self, rec: str, edits: Dict):
@@ -320,6 +324,23 @@ class Gui:
                 scene.edit(model, clean, sorted(set(deleted)))
         except ValueError as err:
             raise Refused(409, str(err))
+
+    def models(self) -> List[Dict]:
+        """The finished models as the robot lists them, for its 3D view (view.html)."""
+        out = []
+        for meta_file in self.work.glob(f'*/{MODEL}/meta.json'):
+            model, cloud = meta_file.parent, meta_file.with_name('cloud.ply')
+            if not RECORDING.fullmatch(model.parent.name) or not cloud.exists():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text())
+            except (OSError, ValueError):
+                continue
+            out.append({**{k: v for k, v in meta.items() if k != 'path'}, 'name': model.parent.name,
+                        'file': 'cloud.ply', 'size': cloud.stat().st_size, 'modified': cloud.stat().st_mtime,
+                        'preview': (model / 'preview.jpg').exists(),
+                        'scene': (model / 'scene.json').exists() and (model / 'points.bin').exists()})
+        return sorted(out, key=lambda m: m['name'], reverse=True)
 
     def file(self, rec: str, name: str) -> Path:
         matching(RECORDING, rec, 'recording')
@@ -421,6 +442,10 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ['api', 'job']:
             since = int(parse_qs(url.query).get('since', ['0'])[0])
             return self.answer(json.dumps(self.gui.jobs.state(max(0, since))).encode())
+        if parts == ['api', 'reconstruction']:
+            return self.answer(json.dumps({'models': self.gui.models()}).encode())
+        if len(parts) == 5 and parts[:3] == ['api', 'reconstruction', 'models']:
+            return self.send_file(self.gui.file(parts[3], parts[4]))
         if len(parts) >= 3 and parts[0] == 'files':
             path = self.gui.file(parts[1], '/'.join(parts[2:]))
             if path.suffix == '.jsonl' and not path.exists():

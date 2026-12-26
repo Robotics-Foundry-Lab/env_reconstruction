@@ -7,6 +7,9 @@ services:
     user: "${HOST_UID:-0}:${HOST_GID:-0}"  # work/ belongs to you, not root
     environment:
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      # NVBLOX is compiled for a new GPU at the first start, which takes 40 s: keep the result
+      CUDA_CACHE_PATH: /work/.cache/cuda
+      CUDA_CACHE_MAXSIZE: "4294967296"
     deploy:
       resources:
         reservations:
