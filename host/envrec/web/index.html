@@ -37,9 +37,10 @@
               <button type="button" data-color="photo">Photo</button><button type="button" data-color="height">Height</button><button type="button" data-color="parts" title="One colour per object, wall, floor and ceiling">Parts</button>
             </div>
             <label class="slider" data-need="dots">Dot size <input type="range" id="size" min="0.5" max="4" step="0.1" value="1.5"></label>
-            <label class="slider" data-need="dots">Hide above <input type="range" id="above" step="0.05"><output id="above-value"></output></label>
+            <label class="slider" data-need="cloud">Hide above <input type="range" id="above" step="0.05"><output id="above-value"></output></label>
             <label class="check" data-need="cloud"><input type="checkbox" id="show-cloud"> Dots</label>
             <label class="check" data-need="objects"><input type="checkbox" id="show-boxes"> Boxes</label>
+            <label class="check" data-need="objects" title="An example object of the same kind in each box"><input type="checkbox" id="show-models"> 3D models</label>
             <button type="button" class="btn" id="view-top">Top view</button>
             <button type="button" class="btn" id="view-reset">Reset view</button>
           </div>

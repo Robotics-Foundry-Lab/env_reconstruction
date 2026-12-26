@@ -5,6 +5,7 @@
 #   ./envrec.sh list  --robot ROBOT:8080                recordings on the robot
 #   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (a few min)
 #   ./envrec.sh analyse --robot ROBOT:8080 --recording ID  floor, walls, objects of a built model
+#   ./envrec.sh arrange --recording ID                  fit walls and boxes together again (seconds)
 #   ./envrec.sh gui   [--robot ROBOT:8080]              all steps in the browser, edit the objects
 #   ./envrec.sh build --help                            all options
 #   ./envrec.sh update --robot ROBOT:8080               get the newest pipeline from the robot
@@ -53,7 +54,7 @@ case "$1" in
     echo "Updated. Run ./envrec.sh setup if the Dockerfile changed."
     ;;
   ""|-h|--help)
-    sed -n '2,11p' "$0"
+    sed -n '2,12p' "$0"
     ;;
   *)
     docker compose run --rm envrec "$@"

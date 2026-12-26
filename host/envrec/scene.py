@@ -7,6 +7,7 @@
   4. floor, walls and ceiling are fitted as planes to what is not furniture
   5. mirrors, screens and windows, which the depth camera can't measure, are closed, see panes.py
   6. each object gets an upright box, turned to fit
+  7. the boxes are made to fit together and to the walls, see arrange.py
 
 Works on a finished cloud.ply and needs no NVBLOX. Results, uploaded next to the cloud:
   scene.json   planes, objects (label, box, size), facts for the web UI
@@ -33,8 +34,9 @@ from scipy.ndimage import label as label_cells
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
+from .arrange import arrange, upright_box
 from .bagdata import open_recording
-from .export import write_cloud
+from .export import write_cloud, write_photos
 from .geometry import invert, Near, rotation_angle, visited
 from .measured import Measured, missing, smooth, tidy, tolerance
 from .panes import close_panes
@@ -558,30 +560,6 @@ def room_angle(walls: List[Dict]) -> float:
     return float(np.angle(np.sum(np.exp(4j * a) * [w['area'] for w in walls])) / 4)
 
 
-def upright_box(q: np.ndarray, yaw: float, floor_z: float) -> Dict:
-    """Upright box around the dots without the few outermost ones; along the walls if that fits."""
-    def around(angle):
-        c, s = np.cos(angle), np.sin(angle)
-        t = q[:, :2] @ np.array([[c, -s], [s, c]])
-        lo, hi = np.percentile(t, [1, 99], axis=0)
-        return lo, hi, float(np.prod(hi - lo))
-
-    angle = yaw
-    hull = cv2.convexHull(q[:, :2].astype(np.float32))
-    tight = np.radians(cv2.minAreaRect(hull)[2])
-    tight = (tight + np.pi / 4) % (np.pi / 2) - np.pi / 4
-    if around(tight)[2] < 0.85 * around(yaw)[2]:
-        angle = tight
-    lo, hi, _ = around(angle)
-    zlo, zhi = np.percentile(q[:, 2], [1, 99])
-    if zlo - floor_z < 0.12:
-        zlo = floor_z                           # stands on the floor
-    c, s = np.cos(angle), np.sin(angle)
-    mid = np.array([[c, -s], [s, c]]) @ ((lo + hi) / 2)
-    return {'center': [*mid, (zlo + zhi) / 2], 'size': [*np.maximum(hi - lo, 0.02), zhi - zlo],
-            'yaw': angle}
-
-
 def first_seen(p: np.ndarray, poses: np.ndarray, stamps: np.ndarray, photo_stamps: np.ndarray,
                K: np.ndarray, size, voxel: float, max_depth: float) -> np.ndarray:
     """When the depth camera first saw each dot, as position 0..1 between the photos of the path."""
@@ -837,10 +815,13 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
         write_cloud(model / 'cloud.ply', new_p.astype(np.float32), new_color)
         set_points(model, len(new_p))
     write_scene(model, scene, segment, seen)
+    scene = arrange_model(model)
     # without lens distortion, like the outlines
     for k in sorted({view['photo'] for o in scene['objects'] for view in o['views']}):
         cv2.imwrite(str(model / f'photo_{k:04d}.jpg'), rec.decode_photo(photos[k]['jpeg'])[..., ::-1],
                     [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if len(photos) == len(meta['path']):    # a model of an older version has no photos of the path
+        add_photos(model, rec, photos)
     LOG.info('Scene analysis: %.1f min', (time.time() - t0) / 60)
 
 
@@ -879,19 +860,50 @@ def scene_files(model: Path) -> List[str]:
     return ['points.bin', *sorted(f for f in photos if (model / f).exists()), 'scene.json']
 
 
+def add_photos(model: Path, rec, photos: List[Dict]):
+    """The photos along the camera path that are missing, for the replay."""
+    write_photos(model, rec, photos)
+    meta = json.loads((model / 'meta.json').read_text())
+    (model / 'meta.json').write_text(json.dumps({**meta, 'photos': True}))
+
+
 def set_points(model: Path, count: int):
     meta = json.loads((model / 'meta.json').read_text())
     (model / 'meta.json').write_text(json.dumps({**meta, 'points': count}))
 
 
 def clear(model: Path):
-    """Remove the analysis of this model, with the changes made to it."""
+    """Remove the analysis of this model, with the changes made to it. The photos stay: they are of the path."""
     if (model / MEASURED_CLOUD).exists():
         (model / MEASURED_CLOUD).replace(model / 'cloud.ply')
         set_points(model, len(read_cloud(model / 'cloud.ply')[0]))
-    for file in [model / 'scene.json', model / 'points.bin', *model.glob('photo_*.jpg'),
-                 *(model / 'found').glob('*')]:
+    for file in [model / 'scene.json', model / 'points.bin', *(model / 'found').glob('*'), *(model / 'raw').glob('*')]:
         file.unlink(missing_ok=True)
+
+
+def arrange_model(model: Path) -> Dict:
+    """Fit the boxes of a finished analysis together. Always from the boxes as they were found, which are
+    kept in raw/, so it can be repeated. Changes made to the objects stay, if the object does."""
+    raw, found = model / 'raw', model / 'found'
+    if not (raw / 'scene.json').exists():
+        raw.mkdir(exist_ok=True)
+        for name in ('points.bin', 'scene.json'):       # scene.json last: then both are there
+            shutil.copy2((found if (found / name).exists() else model) / name, raw / name)
+    before = json.loads((raw / 'scene.json').read_text())
+    data = np.frombuffer((raw / 'points.bin').read_bytes(), '<u2')
+    segment, seen = data[:len(data) // 2], data[len(data) // 2:]
+    path = json.loads((model / 'meta.json').read_text())['path']
+    p, color = read_cloud(model / 'cloud.ply')
+    scene, segment = arrange(before, p, segment, np.array(path)[:, :3], color)
+    edits, left = read_edits(model), {o['segment'] for o in scene['objects']}
+    for file in found.glob('*'):
+        file.unlink()
+    write_scene(model, scene, segment, seen)
+    names = {k: v for k, v in edits['names'].items() if int(k) in left}
+    deleted = [k for k in edits['deleted'] if k in left]
+    if names or deleted:
+        edit(model, names, deleted)
+    return scene
 
 
 def read_edits(model: Path) -> Dict:

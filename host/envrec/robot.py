@@ -67,13 +67,18 @@ class Robot:
 
     def upload(self, name: str, folder: Path, files: List[str]):
         no_photos = False
+        photos = [f for f in files if f.startswith('photo_')]
+        if photos:
+            LOG.info('With %d photos (%.1f MB)', len(photos),
+                     sum((folder / f).stat().st_size for f in photos) / 1e6)
         for fname in files:
             photo = fname.startswith('photo_')
             if photo and no_photos:
                 continue
             path = folder / fname
             size = path.stat().st_size
-            LOG.info('Uploading %s (%.1f MB)', fname, size / 1e6)
+            if not photo:
+                LOG.info('Uploading %s (%.1f MB)', fname, size / 1e6)
             conn = http.client.HTTPConnection(self.host, self.port, timeout=120)
             conn.putrequest('PUT', f'/api/reconstruction/models/{quote(name)}/{quote(fname)}')
             conn.putheader('Content-Type', 'application/octet-stream')
@@ -93,7 +98,7 @@ class Robot:
             conn.close()
             if photo and res.status == 400:
                 no_photos = True    # the rest of the model is fine without them
-                LOG.warning('The feature manager on the robot is too old for photos of the objects: '
+                LOG.warning('The feature manager on the robot is too old for photos: '
                             'update it, then upload again')
             elif res.status >= 300:
                 raise RuntimeError(f'Upload of {fname} failed: {res.status} {body}')

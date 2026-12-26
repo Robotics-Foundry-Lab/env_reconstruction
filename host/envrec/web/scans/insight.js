@@ -101,8 +101,8 @@ export class ObjectBoxes {
     }
   }
 
-  // per frame. shown: draw boxes at all; kept: sure enough to be shown; until: 0..1 while the model builds up, or null
-  place(camera, width, height, { shown, kept, appeared, inside }) {
+  // per frame. shown: draw boxes at all; outlines: false for only their names; kept: sure enough to be shown; until: 0..1 while the model builds up, or null
+  place(camera, width, height, { shown, kept, appeared, inside, outlines = true }) {
     const taken = [];
     // the selected one first, then from near to far: a label that would cover another one is left out
     const order = this.items.map((item) => ({ item, distance: item.top.distanceTo(camera.position) }))
@@ -110,7 +110,7 @@ export class ObjectBoxes {
     for (const { item } of order) {
       const mine = item.object.segment === this.selected;
       const visible = (shown || mine) && kept(item.object) && appeared(item.object) && inside(item.object);
-      item.lines.visible = visible;
+      item.lines.visible = visible && (outlines || mine);
       const seen = item.top.clone().project(camera);
       const x = (seen.x * 0.5 + 0.5) * width;
       const y = (0.5 - seen.y * 0.5) * height;

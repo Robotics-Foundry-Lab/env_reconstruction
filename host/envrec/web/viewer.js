@@ -2,6 +2,7 @@
 // in the robot's 3D Scans tab: scans/ holds copies of points.js and insight.js of feature_manager.
 
 import * as THREE from 'three';
+import { ObjectModels } from './scans/furniture.js';
 import { ObjectBoxes } from './scans/insight.js';
 import { roomControls } from './scans/orbit.js';
 import { EdlPass, FIRST_OBJECT, PARTS, PointCloud, parsePly, parseSegments, shuffle } from './scans/points.js';
@@ -27,12 +28,14 @@ export class Viewer {
     this.grid.rotation.x = Math.PI / 2;
     this.scene.add(this.grid);
     this.boxes = new ObjectBoxes(this.overlay, labels);
+    this.models = new ObjectModels(this.scene);
+    this.renderer.localClippingEnabled = true;
     this.orbit = roomControls(this.camera, this.renderer.domElement);
     this.orbit.addEventListener('start', () => { this.flight = null; });
     this.cloud = null;
     this.match = null;          // merged recordings, a colour for each
     this.lines = {};
-    this.shown = { cloud: true, boxes: false, paths: {} };
+    this.shown = { cloud: true, boxes: false, models: false, paths: {} };
     this.kept = () => true;     // which objects the confidence slider leaves
     this.onPick = null;
     this.listen();
@@ -63,13 +66,15 @@ export class Viewer {
     dom.addEventListener('pointerup', (e) => {
       const click = down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) < 5;
       down = null;
-      if (!click || !this.cloud?.object.visible) return;
+      if (!click) return;
+      if (this.models.group.visible) this.onPick?.(this.models.hit(...at(e))?.object?.segment ?? null);
+      if (!this.cloud?.object.visible) return;
       const i = this.cloud.pickIndex(...at(e));
       const segment = i >= 0 ? this.cloud.segments?.[i] : 0;
       this.onPick?.(segment >= FIRST_OBJECT ? segment : null);
     });
     dom.addEventListener('dblclick', (e) => {
-      const p = this.dots?.object.visible && this.dots.pick(...at(e));
+      const p = this.models.group.visible ? this.models.hit(...at(e))?.point : this.dots?.object.visible && this.dots.pick(...at(e));
       if (p) this.orbit.target.copy(p);
     });
   }
@@ -116,13 +121,16 @@ export class Viewer {
     this.cloud.object.geometry.attributes.segment.needsUpdate = true;
   }
 
-  setObjects(objects) {
+  // scene: scene.json, eyes: where the camera was
+  setObjects(objects, scene = null, eyes = []) {
     this.boxes.set(objects);
+    this.models.set(objects, this.cloud, scene, eyes);
     for (const { label, object } of this.boxes.items) label.addEventListener('click', () => this.onPick?.(object.segment));
   }
 
   select(segment) {
     this.boxes.select(segment);
+    this.models.select(segment);
     if (this.cloud) this.cloud.selected = segment;
   }
 
@@ -195,7 +203,10 @@ export class Viewer {
     const r = this.renderer;
     const cloud = this.shown.cloud && this.dots;
     for (const c of [this.cloud, this.match]) if (c) c.object.visible = c === cloud;
-    this.grid.visible = !cloud;
+    const models = !cloud && this.shown.models && !this.shown.match;
+    this.models.group.visible = models;
+    if (models) this.models.place({ kept: this.kept, appeared: () => true, inside: () => true });
+    this.grid.visible = !cloud && !(models && this.models.hasFloor);
     if (cloud) {
       cloud.updateScale(this.camera, r.getDrawingBufferSize(new THREE.Vector2()).y, r.getPixelRatio());
       this.edl.dotSize = cloud.size;

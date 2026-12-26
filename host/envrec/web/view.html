@@ -25,6 +25,7 @@
   </svg>
   <section id="view-scans" class="map-view scans-view">
     <div class="map-canvas scans-canvas"></div>
+    <div class="scans-real" hidden><img alt="Photo of the robot at this place"></div>
     <div class="map-overlay scans-overlay" hidden>
       <div class="map-overlay-card">
         <strong></strong>
@@ -73,7 +74,14 @@
       <div class="map-panel-body">
         <p class="scans-info"></p>
         <div class="map-settings">
-          <div class="scans-row scans-model-only">Colour
+          <div class="scans-row scans-scene-only">Show
+            <div class="segmented scans-show" role="group" aria-label="What to show">
+              <button type="button" data-show="dots" title="The scanned dots">Dots</button>
+              <button type="button" data-show="boxes" title="Only the boxes of the objects">Boxes</button>
+              <button type="button" data-show="models" title="An example object of the same kind in place of each box">3D models</button>
+            </div>
+          </div>
+          <div class="scans-row scans-model-only scans-dots-only">Colour
             <div class="segmented scans-color" role="group" aria-label="Colour of the points">
               <button type="button" data-color="photo" title="Colours from the camera images">Photo</button>
               <button type="button" data-color="height" title="Colour by height above the floor">Height</button>
@@ -81,13 +89,13 @@
               <button type="button" class="scans-scene-only" data-color="parts" title="One colour per object, wall, floor and ceiling">Parts</button>
             </div>
           </div>
-          <label class="range scans-model-only">Dot size <output class="scans-size-value"></output>
+          <label class="range scans-model-only scans-dots-only">Dot size <output class="scans-size-value"></output>
             <input type="range" class="scans-size" aria-label="Size of the dots">
           </label>
-          <label class="range scans-model-only">Shading <output class="scans-shading-value"></output>
+          <label class="range scans-model-only scans-dots-only">Shading <output class="scans-shading-value"></output>
             <input type="range" class="scans-shading" aria-label="Darken edges and depth steps (Eye-Dome Lighting)">
           </label>
-          <label class="range scans-model-only">Points shown <output class="scans-detail-value"></output>
+          <label class="range scans-model-only scans-dots-only">Points shown <output class="scans-detail-value"></output>
             <input type="range" class="scans-detail" aria-label="Share of the points drawn; fewer is faster on weak devices">
           </label>
           <label class="range">Hide above <output class="scans-cut-value"></output>
@@ -96,7 +104,7 @@
           <label class="range scans-model-only">Hide below <output class="scans-below-value"></output>
             <input type="range" class="scans-below" aria-label="Hide the model below this height">
           </label>
-          <label class="check scans-scene-only"><input type="checkbox" class="scans-show-boxes"> Show object boxes</label>
+          <label class="check scans-scene-only"><input type="checkbox" class="scans-show-boxes"> <span>Show object boxes</span></label>
           <label class="range scans-scene-only" title="Hide objects the detector was less sure of: boxes, list and floor plan">Min. confidence <output class="scans-sure-value"></output>
             <input type="range" class="scans-sure" min="0" max="0.95" step="0.05" aria-label="Hide objects with a lower confidence">
           </label>
@@ -142,6 +150,7 @@
         <div class="scans-timeline" hidden>
           <button type="button" class="btn scans-play" aria-pressed="false" title="Replay the robot's camera path"></button>
           <button type="button" class="btn scans-build" aria-pressed="false" title="Watch the model appear as the robot saw it" hidden></button>
+          <button type="button" class="btn scans-real-toggle" aria-pressed="false">Real<span class="wide"> photos</span></button>
           <input type="range" class="scans-time" aria-label="Position on the camera path">
           <output class="scans-time-value"></output>
         </div>

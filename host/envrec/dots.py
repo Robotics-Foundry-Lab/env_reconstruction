@@ -25,7 +25,7 @@ import torch
 import torch.nn.functional as F
 
 from .bagdata import open_recording, Recording
-from .export import write_cloud
+from .export import write_cloud, write_photos
 from .geometry import invert, Near
 from .path import camera_path, parts_of, posed_photos, save_path
 from .refine import refine
@@ -420,6 +420,7 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     (out / 'cloud_nvblox.ply').unlink(missing_ok=True)      # of an earlier build, see scene.py
     write_cloud(out / 'cloud.ply', p, rgb)
     preview(p, rgb, voxel, out / 'preview.jpg')
+    write_photos(out, rec, photos, again=True)
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
          for n, T in zip(nodes, poses)]))

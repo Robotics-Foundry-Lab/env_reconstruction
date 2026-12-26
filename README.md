@@ -111,6 +111,7 @@ The result is in `work/<recording>/model_nvblox/`:
 | `cloud.ply` | the point cloud with RGB colours (binary PLY: float x y z, uchar red green blue). Uploaded for the 3D Scans tab; also opens in CloudCompare, MeshLab or Open3D |
 | `preview.jpg`, `meta.json` | thumbnail from above and the facts for the tab: size, spacing, camera path |
 | `trajectory.json`, `camera.json` | the smooth path of the depth camera in the `map` frame, and the measured error of its distances |
+| `photo_0012.jpg` | the photo at this place of the camera path, 960 px wide; those of the objects have all pixels |
 | `cloud_nvblox.ply` | after the analysis: the dots as NVBLOX made them, without the added parts |
 
 Options (`./envrec.sh build --help`):
@@ -121,7 +122,8 @@ Options (`./envrec.sh build --help`):
 | `--max-depth 3` | leave out what was farther away than this (default 4 m): fewer frayed edges |
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
-| `./envrec.sh upload … --only-cloud` | only the dots, without boxes, names and photos. Objects that the robot has for this model go |
+| `./envrec.sh photos --recording ID` | adds the photos for [*Real photos*](#3-view-it-browser) to a model of an older version, takes seconds |
+| `./envrec.sh upload … --only-cloud` | only the dots, and the photos of the path, without boxes and names. Objects that the robot has for this model go |
 
 ### All steps in the browser
 
@@ -138,7 +140,7 @@ The page runs the same steps as `build`, one by one or all together, and shows w
 | Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
 | Point cloud | the dots; spacing and depth range can be set |
 | Find objects | *Photos to search*: all, or only every 2nd to 10th for a quick result. Every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
-| Check objects | the 3D boxes, and a list with the objects of one kind in one row that unfolds; a click on its title minimizes it. Click an object to see its photos; rename it (F2 or double-click) or delete it (Del); Ctrl+Z undoes, deleted ones can be restored. *Min. confidence* hides unsure objects and can delete them together |
+| Check objects | the 3D boxes, and a list with the objects of one kind in one row that unfolds; a click on its title minimizes it. Click an object to see its photos; rename it (F2 or double-click) or delete it (Del); Ctrl+Z undoes, deleted ones can be restored. *Min. confidence* hides unsure objects and can delete them together. *3D models* shows, if *Dots* is off, an [example model](#3-view-it-browser) at the place of each object |
 | Upload | sends the model with your changes to the robot, or without *With the objects* only the dots |
 
 **Build and upload, without objects** is the fastest way to the robot: it skips the search for objects, which
@@ -203,6 +205,14 @@ every 5 or 10. The dots don't change, only the search gets faster. Recording 000
 Normally an object must be seen in two photos. Here one is enough if SAM 3 is sure, so a few more are wrong. Run the search again with all photos
 before you rename or delete objects.
 
+At the end the walls are closed to rooms with right angles, and the boxes are [fitted together](#floor-walls-and-objects-in-the-point-cloud):
+pictures and windows lie flat on their wall, and what was found twice is one object. For a scan that was analysed
+before, this alone takes seconds; new names and deleted objects stay:
+
+```bash
+./envrec.sh arrange --recording 0003_20261222-201500
+```
+
 It adds to the model: `scene.json` (floor, walls, objects with their boxes), `points.bin` (for each
 dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`, up to three photos per
 object: the surest detections from directions at least 10° apart, or if the robot saw it only from
@@ -266,12 +276,16 @@ In the **3D Scans** tab:
   inside by up to 60 cm where the simplified walls would cut through them.
 - **Speed** is the speed of both Fly mode and the replay (0.05–5 m/s); the wheel changes it while
   flying or replaying.
-- **Screenshot** saves the view as PNG. **Hide** folds the controls into a small button.
+- **Real photos** shows on the path what the robot's camera saw, instead of the model from the same place; click again to
+  compare. There is one photo about every 12 cm or 6°. `build` and `analyse` save them, 15 to 20 MB per scan, and every upload includes them: people in
+  the recording can be seen in them on the robot's page.
+- **Screenshot** saves the view as PNG, or the real photo that is shown. **Hide** folds the controls into a small button.
 
 Settings in the panel (remembered by the browser):
 
 | Setting | |
 |---|---|
+| Show | **Dots**: the point cloud. **Boxes**: only the objects' boxes, the floor and the walls. **3D models**: also an example model of its kind in each box, such as a chair or a sofa. Its place, size and colour come from the scan, and usually the side it faces; its shape is not the real one. Objects without a model of their kind are plain blocks |
 | Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Distance**: a heatmap of the distance from where you look, red is near and blue far; it follows the camera, also during **Play path**. **Parts**: floor, walls, ceiling and each object in its own colour |
 | Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
@@ -535,6 +549,18 @@ flowchart TB
    same place, and fills them there with the colours of the photo.
 7. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
+8. **Closed rooms.** The walls that were seen are slanted by a degree or two and have gaps. `rooms.py` turns them to right
+   angles, joins those less than 35 cm apart and closes the outline around what was scanned. Of outlines that fit about equally well, the one with
+   the fewest corners wins: a rectangle, if it can be one. What was seen only through a window or in a mirror is no room.
+   So a wall can be some 10 cm off the dots; measure on the dots, not on the walls.
+9. **Boxes that fit together.** `arrange.py` knows how things stand in a home. Doubles become one object, and the doors of a
+   cupboard belong to it. Pictures, mirrors, windows, doors, curtains and radiators are put flat on their wall if it is less than 40 cm away. Cupboards and
+   shelves stand with their back at it. What can't be is dropped, such as a window of 10 cm or a plant outside of the rooms. The log names each one.
+   A curtain ends where its colour and its full height end; a window that was taken for a part of it becomes an object of its own.
+   Reflections go, too: if the photos see an object through a TV or mirror and its dots lie on or behind the glass, it is removed, and one that is
+   only partly there gets a smaller box. For windows it must be 15 cm behind, as plants on the sill are real. This needs a pane that was closed flat (step 6):
+   what is behind an opening that was taken for a mirror stays.
+   The boxes as they were found stay in `raw/`.
 
 ### Merging recordings
 
@@ -575,7 +601,9 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `refine.py` | `refine()` fits the path to the depth images and measures the errors of the camera |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
 | `thin.py` | `thin_parts()` adds table legs and floor that NVBLOX averages away |
-| `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos, `upright_box()` the boxes |
+| `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos |
+| `rooms.py` | `close_walls()`: closed rooms with right angles |
+| `arrange.py` | `arrange()` fits the boxes to each other and to the walls, `upright_box()` |
 | `measured.py` | `Measured` compares dots with the depth images, `missing()` adds parts, `smooth()` the surfaces |
 | `panes.py` | `close_panes()` fills mirrors, screens and windows |
 | `objects.py` | `Finder`: SAM 3 and the `WORDS` it looks for |
@@ -592,7 +620,7 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, refine, dots, thin, scene, measured, panes, objects, names, export, robot, gui);
+                        envrec.sh, envrec/ (bagdata, path, refine, dots, thin, scene, rooms, arrange, measured, panes, objects, names, export, robot, gui);
                         envrec/web/: page of the GUI. web/scans/ and robot.css are copies of feature_manager's,
                         view.html is its 3D Scans tab
 docs/                   figures of this README and the script that draws them
@@ -600,7 +628,7 @@ docs/                   figures of this README and the script that draws them
 
 The feature manager's side (the 3D Scans tab and the `/api/reconstruction` endpoints) lives in
 `feature_manager`: `feature_manager/reconstruction.py` and `web/scans/` (`points.js` draws the
-point clouds, `insight.js` the object boxes and the cut box, `orbit.js` the Orbit controls, `plan.js` the floor plan). The folders it serves are
+point clouds, `insight.js` the object boxes and the cut box, `furniture.js` the example models, `orbit.js` the Orbit controls, `plan.js` the floor plan). The folders it serves are
 set under `reconstruction:` in `features.yml`.
 
 ## Limits

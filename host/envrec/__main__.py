@@ -139,6 +139,7 @@ def cmd_build(args):
         'max_depth': args.max_depth,
         'build_minutes': round(result['minutes'], 1),
         # camera positions and viewing directions in recording order, for "Fly camera path"
+        'photos': True,         # photo_<number>.jpg for each of them
         'path': [[*np.round(T[:3, 3], 3).tolist(), *np.round(T[:3, 2], 3).tolist()]
                  for T in result['cameras']],
     }))
@@ -172,7 +173,32 @@ def cmd_analyse(args):
     upload(args, args.recording, root / MODEL)
 
 
+def cmd_arrange(args):
+    from . import scene
+    model = Path(args.work) / args.recording / MODEL
+    if not (model / 'scene.json').exists():
+        raise SystemExit(f'{model} has no objects yet: run analyse first')
+    scene.arrange_model(model)
+
+
+def cmd_photos(args):
+    from .bagdata import open_recording
+    from .path import built_path, posed_photos
+    from .scene import add_photos
+    root = Path(args.work) / args.recording
+    model = root / MODEL
+    if not (model / 'cloud.ply').exists():
+        raise SystemExit(f'{model} has no model: run build first')
+    rec = open_recording(root / 'bag')
+    photos = posed_photos(rec, *built_path(rec, model))
+    if len(photos) != len(json.loads((model / 'meta.json').read_text())['path']):
+        raise SystemExit('The model was built from other photos: run build again')
+    add_photos(model, rec, photos)
+    LOG.info('%d photos for the replay of the camera path', len(photos))
+
+
 def upload(args, rec_id: str, model: Path):
+    from .export import path_photos
     from .robot import Robot
     from .scene import scene_files
     if not args.robot:
@@ -185,9 +211,10 @@ def upload(args, rec_id: str, model: Path):
     files = [meta.get('web_file', 'cloud.ply')]
     if (model / 'preview.jpg').exists():
         files.append('preview.jpg')
+    files += path_photos(model, len(meta.get('path', ()))) if meta.get('photos') else []
     only_cloud = getattr(args, 'only_cloud', False)
     if not only_cloud:      # the robot removes the old objects when it gets a new cloud
-        files += scene_files(model)
+        files += [f for f in scene_files(model) if f not in files]
     # meta.json last: the web UI lists a model only once it is complete
     Robot(args.robot).upload(meta['name'], model, files + ['meta.json'])
     (model.parent / 'uploaded.json').write_text(json.dumps(
@@ -235,6 +262,12 @@ def main(argv=None):
     up.add_argument('--recording', required=True)
     up.add_argument('--name')
     up.add_argument('--only-cloud', action='store_true', help='without the objects and their boxes')
+    ar = sub.add_parser('arrange', help='fit the boxes of a finished analysis together again: no doubles, '
+                                        'flat on the walls. Takes seconds, analyse does it too')
+    ar.add_argument('--recording', required=True)
+    ph = sub.add_parser('photos', help='add the photos for the replay of the camera path to a model of an '
+                                       'older version; build and analyse do it too')
+    ph.add_argument('--recording', required=True)
     dl = sub.add_parser('download', help='only download a recording')
     dl.add_argument('--robot', required=True)
     dl.add_argument('--recording', required=True)
@@ -248,14 +281,15 @@ def main(argv=None):
     gu.add_argument('--port', type=int, default=8090)
     gu.add_argument('--host', default='127.0.0.1',
                     help='default: only this PC. 0.0.0.0: everyone in the network, there is no password')
-    for sp in (lp, bp, an, up, dl, me, pa, gu):
+    for sp in (lp, bp, an, ar, ph, up, dl, me, pa, gu):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')
     args = p.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s',
                         datefmt='%H:%M:%S', stream=sys.stdout)
     logging.getLogger('httpx').setLevel(logging.WARNING)     # a line per request to Hugging Face
-    {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'upload': cmd_upload,
+    {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'arrange': cmd_arrange, 'photos': cmd_photos,
+     'upload': cmd_upload,
      'download': cmd_download, 'path': cmd_path, 'merge': cmd_merge,
      'gui': cmd_gui}[args.cmd](args)
 

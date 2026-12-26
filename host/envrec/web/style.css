@@ -27,6 +27,7 @@ input[type="range"], input[type="checkbox"], progress { accent-color: var(--acce
 .btn { font: inherit; font-weight: 550; padding: 5px 12px; border-radius: 7px; border: 1px solid var(--border-strong); background: var(--surface); color: var(--text); cursor: pointer; }
 .btn:hover:not(:disabled) { background: var(--surface-2); }
 .btn:disabled { opacity: .45; cursor: default; }
+.check:has(input:disabled) { opacity: .45; cursor: default; }
 .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .btn.primary:hover:not(:disabled) { background: var(--accent-hover); }
 .btn.danger { color: var(--bad); }

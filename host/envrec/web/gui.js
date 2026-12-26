@@ -60,6 +60,7 @@ const state = {
   finds: [], given: [], photo: null, findView: 'photos',
   options: { voxel: 0.02, max_depth: 4, objects: '', names: true, every: 1, name: null, with_objects: true },
   page: 'steps',
+  models: true,           // example objects in the boxes while the dots are hidden
 };
 
 let viewer = null;
@@ -634,6 +635,9 @@ function renderView() {
   for (const box of document.querySelectorAll('[data-path]')) box.checked = look.paths.includes(box.dataset.path);
   $('#show-cloud').checked = look.cloud;
   $('#show-boxes').checked = look.boxes;
+  $('#show-models').checked = state.models;
+  $('#show-models').disabled = look.cloud || matching;      // they are in place of the dots
+  $('#show-models').parentElement.title = $('#show-models').disabled ? 'Untick Dots to see an example object in each box' : 'An example object of the same kind in each box';
   for (const b of $('#color').children) {
     b.setAttribute('aria-pressed', String(b.dataset.color === look.color));
     b.disabled = b.dataset.color === 'parts' && (!state.scene || matching);
@@ -648,13 +652,14 @@ function renderView() {
   $('#empty').hidden = !empty;
   $('#empty p').textContent = empty;
   if (!viewer) return;
-  viewer.shown = { match: matching, cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
+  viewer.shown = { match: matching, cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), models: state.models && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
   viewer.kept = isSure;
   if (!cloud) return;
   const above = $('#above');
   const off = Number(above.value) >= Number(above.max) - 0.06;
   $('#above-value').textContent = off ? 'Off' : `${Number(above.value).toFixed(2)} m`;
   cloud.setClip(-1e9, off ? 1e9 : Number(above.value));
+  viewer.models.setClip(-1e9, off ? 1e9 : Number(above.value));
   cloud.size = (matching ? 0.035 : rec.meta.voxel || 0.02) * Number($('#size').value);
   cloud.mode = look.color === 'parts' && !state.scene ? 'photo' : look.color;
 }
@@ -746,7 +751,8 @@ function kept() {
 
 function applyEdits() {
   viewer?.setDeleted(state.deleted);
-  viewer?.setObjects(kept());
+  const eyes = (state.path?.smooth || []).filter((_, i, all) => i % Math.ceil(all.length / 200) === 0);
+  viewer?.setObjects(kept(), state.scene, eyes);
   if (!kept().some((o) => o.segment === state.selected)) state.selected = null;
   viewer?.select(state.selected);
 }
@@ -994,6 +1000,7 @@ for (const box of document.querySelectorAll('[data-path]')) {
   });
 }
 $('#show-cloud').addEventListener('change', (e) => { state.look.cloud = e.target.checked; renderView(); });
+$('#show-models').addEventListener('change', (e) => { state.models = e.target.checked; renderView(); });
 $('#show-boxes').addEventListener('change', (e) => { state.look.boxes = e.target.checked; renderView(); });
 for (const b of $('#color').children) b.addEventListener('click', () => { state.look.color = b.dataset.color; state.look.cloud = true; renderView(); });
 for (const id of ['#size', '#above']) $(id).addEventListener('input', renderView);

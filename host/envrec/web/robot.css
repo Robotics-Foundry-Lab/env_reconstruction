@@ -1273,7 +1273,7 @@ a.btn { text-decoration: none; }
 .scans-dock[data-open="false"] .scans-bar { padding: 8px 12px; }
 .scans-dock[data-open="false"] .scans-bar > :not(.scans-dock-toggle) { display: none; }
 .scans-dock[data-open="false"] .scans-dock-toggle { position: static; font-weight: 600; }
-.scans-timeline { flex-basis: 100%; display: flex; align-items: center; gap: 10px; }
+.scans-timeline { flex-basis: 100%; min-width: 0; display: flex; align-items: center; gap: 10px; }
 .scans-timeline[hidden] { display: none; }
 .scans-timeline input { flex: 1; min-width: 0; margin: 0; accent-color: var(--accent); }
 .scans-timeline output { min-width: 92px; text-align: right; font-size: 12.5px; color: var(--text); font-variant-numeric: tabular-nums; }
@@ -1293,6 +1293,11 @@ a.btn { text-decoration: none; }
 .scans-measure-label[hidden], .scans-legend[hidden] { display: none; }
 /* scene analysis: identified objects, parts of the room, floor plan */
 .scans-view:not([data-scene="true"]) .scans-scene-only { display: none; }
+.scans-view:not([data-show="dots"])[data-show] .scans-dots-only { display: none; }
+.scans-real { position: absolute; inset: 0; background: #0d1014; pointer-events: none; } /* dragging still leaves the path */
+.scans-real[hidden] { display: none; }
+.scans-real img { width: 100%; height: 100%; object-fit: contain; display: block; }
+.scans-view[data-real="true"] :is(.scans-object-labels, .scans-measure-labels, .scans-legend) { display: none; }
 .scans-object-labels { position: absolute; inset: 0; overflow: hidden; pointer-events: none; }
 .scans-object-label { position: absolute; top: 0; left: 0; padding: 2px 8px; border-radius: 6px; white-space: nowrap;
   background: rgba(13, 16, 20, .78); color: #fff; font-size: 12px; font-weight: 600; border-left: 3px solid var(--object); }
@@ -1408,7 +1413,7 @@ a.btn { text-decoration: none; }
   .scans-speed { flex-basis: 100%; }
   .scans-speed input { flex: 1; width: auto; min-width: 0; }
   .scans-timeline, .scans-speed { margin-right: -36px; }
-  .scans-timeline { gap: 8px; }
+  .scans-timeline { gap: 6px; }
   .scans-timeline output, .scans-speed output { min-width: 74px; text-align: right; font-size: 12px; }
   .scans-play { min-width: 38px; }
   .scans-panel { font-size: 12.5px; }
