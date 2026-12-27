@@ -190,6 +190,7 @@ model built earlier, or to look for other things, run it alone; the dots are not
 | `--objects "chair,printer"` | English words to look for instead of the usual furniture (`WORDS` in `host/envrec/objects.py`) |
 | `--every 10` | search only every 10th photo: a quick look, see below |
 | `--no-names` | keep the detector's words, without the vision language model |
+| `--no-arrange` | leave boxes and walls as they were found, not [fitted together](#floor-walls-and-objects-in-the-point-cloud) |
 | `--no-objects` | only floor, walls and ceiling; needs no models |
 | `--no-scene` (`build` only) | no analysis at all |
 
@@ -211,7 +212,11 @@ before, this alone takes seconds; new names and deleted objects stay:
 
 ```bash
 ./envrec.sh arrange --recording 0003_20261222-201500
+./envrec.sh arrange --recording 0003_20261222-201500 --off    # back to the boxes and walls as they were found
 ```
+
+In the GUI this is the switch **Fit the boxes to each other and to the walls** in the step *Check objects*. Both results are kept, so
+you can switch back and forth. The robot gets the one that is on with the next upload.
 
 It adds to the model: `scene.json` (floor, walls, objects with their boxes), `points.bin` (for each
 dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`, up to three photos per
@@ -560,7 +565,8 @@ flowchart TB
    Reflections go, too: if the photos see an object through a TV or mirror and its dots lie on or behind the glass, it is removed, and one that is
    only partly there gets a smaller box. For windows it must be 15 cm behind, as plants on the sill are real. This needs a pane that was closed flat (step 6):
    what is behind an opening that was taken for a mirror stays.
-   The boxes as they were found stay in `raw/`.
+   A window in a sloping roof stays as it was measured: the rules know only upright walls, and a box can't be tilted.
+   The boxes as they were found stay in `raw/`, and `--off` brings them back.
 
 ### Merging recordings
 

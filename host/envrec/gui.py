@@ -300,8 +300,21 @@ class Gui:
                 words = ','.join(w.strip() for w in str(options.get('objects') or '').split(',') if w.strip())
                 commands[step] = ['analyse', this, *([f'--objects={words}'] if words else []),
                                   *(['--no-names'] if options.get('names') is False else []),
+                                  *(['--no-arrange'] if options.get('arrange') is False else []),
                                   f'--every={int(number(options.get("every", 1), 1, 100, "Photos"))}']
         self.jobs.start(rec, commands)
+
+    def arrange(self, rec: str, on):
+        """Fit the boxes to each other and to the walls, or show them as they were found."""
+        model = self.work / matching(RECORDING, rec, 'recording') / MODEL
+        if not isinstance(on, bool):
+            raise Refused(400, 'on must be true or false')
+        if self.jobs.busy(rec):
+            raise Refused(409, 'Wait until the running step has finished')
+        if not (model / 'scene.json').exists():
+            raise Refused(404, 'This scan has no objects yet')
+        with self.editing:
+            scene.arrange_model(model, on)
 
     def edit(self, rec: str, edits: Dict):
         model = self.work / matching(RECORDING, rec, 'recording') / MODEL
@@ -434,6 +447,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.gui.set_robot(str(body.get('robot') or ''))
             elif len(parts) == 3 and parts[:2] == ['api', 'edits']:
                 self.gui.edit(parts[2], body)
+            elif len(parts) == 3 and parts[:2] == ['api', 'arrange']:
+                self.gui.arrange(parts[2], body.get('on'))
             else:
                 raise Refused(404, 'Not found')
             return self.answer(b'{"ok": true}')

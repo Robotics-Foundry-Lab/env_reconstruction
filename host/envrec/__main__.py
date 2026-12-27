@@ -157,7 +157,7 @@ def analyse(args, bag: Path, model: Path):
     LOG.info('== Scene: floor, walls and objects')
     try:
         scene.run(bag, model, args.objects.split(',') if args.objects else None, not args.no_objects,
-                  not args.no_names, args.every)
+                  not args.no_names, args.every, not args.no_arrange)
     except Exception:
         scene.clear(model)
         if args.cmd == 'analyse':
@@ -178,7 +178,7 @@ def cmd_arrange(args):
     model = Path(args.work) / args.recording / MODEL
     if not (model / 'scene.json').exists():
         raise SystemExit(f'{model} has no objects yet: run analyse first')
-    scene.arrange_model(model)
+    scene.arrange_model(model, not args.off)
 
 
 def cmd_photos(args):
@@ -257,6 +257,8 @@ def main(argv=None):
         sp.add_argument('--no-objects', action='store_true', help='only floor and walls')
         sp.add_argument('--no-names', action='store_true',
                         help="keep the detector's words, without the vision language model")
+        sp.add_argument('--no-arrange', action='store_true',
+                        help='leave the boxes and walls as they were found: not fitted together')
     up = sub.add_parser('upload', help='upload a built model again')
     up.add_argument('--robot', required=True)
     up.add_argument('--recording', required=True)
@@ -265,6 +267,7 @@ def main(argv=None):
     ar = sub.add_parser('arrange', help='fit the boxes of a finished analysis together again: no doubles, '
                                         'flat on the walls. Takes seconds, analyse does it too')
     ar.add_argument('--recording', required=True)
+    ar.add_argument('--off', action='store_true', help='back to the boxes and walls as they were found')
     ph = sub.add_parser('photos', help='add the photos for the replay of the camera path to a model of an '
                                        'older version; build and analyse do it too')
     ph.add_argument('--recording', required=True)

@@ -761,8 +761,9 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
 
 
 def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool = True,
-        names: bool = True, every: int = 1):
-    """Analyse the finished model in this folder; adds scene.json and points.bin to it."""
+        names: bool = True, every: int = 1, fit: bool = True):
+    """Analyse the finished model in this folder; adds scene.json and points.bin to it.
+    fit: the boxes to each other and to the walls, see arrange_model()."""
     t0 = time.time()
     meta = json.loads((model / 'meta.json').read_text())
     clear(model)                    # the dots as NVBLOX made them
@@ -815,9 +816,9 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
         write_cloud(model / 'cloud.ply', new_p.astype(np.float32), new_color)
         set_points(model, len(new_p))
     write_scene(model, scene, segment, seen)
-    scene = arrange_model(model)
+    fitted = arrange_model(model, fit)
     # without lens distortion, like the outlines
-    for k in sorted({view['photo'] for o in scene['objects'] for view in o['views']}):
+    for k in sorted({view['photo'] for s in (scene, fitted) for o in s['objects'] for view in o['views']}):
         cv2.imwrite(str(model / f'photo_{k:04d}.jpg'), rec.decode_photo(photos[k]['jpeg'])[..., ::-1],
                     [cv2.IMWRITE_JPEG_QUALITY, 85])
     if len(photos) == len(meta['path']):    # a model of an older version has no photos of the path
@@ -881,9 +882,10 @@ def clear(model: Path):
         file.unlink(missing_ok=True)
 
 
-def arrange_model(model: Path) -> Dict:
-    """Fit the boxes of a finished analysis together. Always from the boxes as they were found, which are
-    kept in raw/, so it can be repeated. Changes made to the objects stay, if the object does."""
+def arrange_model(model: Path, fit: bool = True) -> Dict:
+    """Fit the boxes of a finished analysis together; without fit they are again as they were found. Always
+    from what is kept in raw/, so it can be repeated. Changes made to the objects stay; those of an object
+    that is not there now wait in raw/edits.json until it is again."""
     raw, found = model / 'raw', model / 'found'
     if not (raw / 'scene.json').exists():
         raw.mkdir(exist_ok=True)
@@ -892,10 +894,21 @@ def arrange_model(model: Path) -> Dict:
     before = json.loads((raw / 'scene.json').read_text())
     data = np.frombuffer((raw / 'points.bin').read_bytes(), '<u2')
     segment, seen = data[:len(data) // 2], data[len(data) // 2:]
-    path = json.loads((model / 'meta.json').read_text())['path']
-    p, color = read_cloud(model / 'cloud.ply')
-    scene, segment = arrange(before, p, segment, np.array(path)[:, :3], color)
+    if fit:
+        path = json.loads((model / 'meta.json').read_text())['path']
+        p, color = read_cloud(model / 'cloud.ply')
+        scene, segment = arrange(before, p, segment, np.array(path)[:, :3], color)
+    else:
+        scene = {**before, 'arranged': False}
+        LOG.info('The %d boxes and the walls are as they were found', len(scene['objects']))
     edits, left = read_edits(model), {o['segment'] for o in scene['objects']}
+    if (raw / 'edits.json').exists():
+        waiting = json.loads((raw / 'edits.json').read_text())
+        edits = {'names': {**waiting['names'], **edits['names']},
+                 'deleted': sorted({*waiting['deleted'], *edits['deleted']})}
+    (raw / 'edits.json').write_text(json.dumps({
+        'names': {k: v for k, v in edits['names'].items() if int(k) not in left},
+        'deleted': [k for k in edits['deleted'] if k not in left]}))
     for file in found.glob('*'):
         file.unlink()
     write_scene(model, scene, segment, seen)

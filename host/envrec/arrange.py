@@ -6,7 +6,8 @@
      boards above each other are one shelf
      and a curtain gives back the window it swallowed
   2. what can't be is dropped: a window of 10 cm, a chair outside of the walls
-  3. pictures, windows, mirrors, doors ... lie flat on their wall, or on the cupboard they hang on
+  3. pictures, windows, mirrors, doors ... lie flat on their wall, or on the cupboard they hang on;
+     a window in a sloping roof stays as it was measured
   4. furniture stands along its wall and not in it
   5. what still sticks into each other a little is cut where they meet
 
@@ -338,6 +339,28 @@ def possible(b: Box) -> bool:
     return max(b.size[:2]) >= wide and b.size[2] >= high
 
 
+def in_roof(b: Box, p: np.ndarray) -> bool:
+    """Is this window in a sloping roof? The surface around it says so: more of it lies on one sloping
+    plane than on any upright one."""
+    c, s = np.cos(b.yaw), np.sin(b.yaw)
+    d = p - b.center
+    near = np.all(np.abs(np.c_[d[:, :2] @ np.array([[c, -s], [s, c]]), d[:, 2]]) < b.size / 2 + 0.35, axis=1)
+    near[b.dots] = False
+    q = p[near]
+    if len(q) < 100:
+        return False
+    rng = np.random.default_rng(0)
+    one, two, three = (q[rng.integers(0, len(q), 1500)] for _ in range(3))
+    normal = np.cross(two - one, three - one)
+    long = np.linalg.norm(normal, axis=1)
+    ok = long > 0.02
+    normal, one = normal[ok] / long[ok, None], one[ok]
+    some = q[rng.choice(len(q), min(len(q), 3000), replace=False)]
+    on = (np.abs(some @ normal.T - np.einsum('ij,ij->i', one, normal)) < 0.03).mean(0)
+    level = np.abs(normal[:, 2])
+    return on[(level > 0.35) & (level < 0.94)].max(initial=0) > on[level < 0.2].max(initial=0)
+
+
 def lines(walls: List[Dict]) -> List[Dict]:
     out = []
     for w in walls:
@@ -376,6 +399,10 @@ def hang(b: Box, walls: List[Dict], eyes: np.ndarray, p: np.ndarray):
     found = wall_of(b, walls, TO_WALL)
     # an open door stands away from its wall, and is as it was measured
     if found and b.label == 'door' and b.reach(found[0]['normal']) > 0.8 * b.reach(found[0]['along']):
+        found = None
+    # a pane that was seen across this wall is not on it
+    if found and b.label in ('window', 'mirror') and max(b.size[:2]) > 3 * min(b.size[:2]) \
+            and b.reach(found[0]['normal']) > 2 * b.reach(found[0]['along']):
         found = None
     if not found:
         thin = int(b.size[1] <= b.size[0])
@@ -515,7 +542,9 @@ def arrange(scene: Dict, p: np.ndarray, segment: np.ndarray, eyes: np.ndarray,
         if b.label in ALONG_WALL:
             stand(b, walls)
     for b in boxes:
-        if b.label in FLAT:
+        if b.label == 'window' and in_roof(b, p):
+            log.append(f'{b.o["name"]} is in a sloping roof and stays as it was measured')
+        elif b.label in FLAT:
             near = eyes[np.linalg.norm(eyes[:, :2] - b.center[:2], axis=1) < 4, :2]
             if b.label not in ON_FRONT or not on_front(b, boxes, near):
                 hang(b, walls, near, p)

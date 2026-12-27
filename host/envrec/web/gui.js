@@ -58,7 +58,7 @@ const state = {
   names: {}, deleted: [], undo: [], selected: null, sure: 0, renaming: null,
   open: new Set(), folded: false,   // kinds of objects unfolded in the list; the list minimized
   finds: [], given: [], photo: null, findView: 'photos',
-  options: { voxel: 0.02, max_depth: 4, objects: '', names: true, every: 1, name: null, with_objects: true },
+  options: { voxel: 0.02, max_depth: 4, objects: '', names: true, arrange: true, every: 1, name: null, with_objects: true },
   page: 'steps',
   models: true,           // example objects in the boxes while the dots are hidden
 };
@@ -292,6 +292,35 @@ function choice(label, key, options) {
   return row;
 }
 
+// Fitted boxes, or as they were found. Both are kept, so it can be switched back and forth
+function arrangeSwitch() {
+  const row = el('label', '', 'Fit the boxes to each other and to the walls');
+  const input = el('input');
+  Object.assign(input, { type: 'checkbox', name: 'fitted', checked: state.arranging ?? Boolean(state.scene?.arranged), disabled: busyHere() || state.arranging != null || !state.scene });
+  input.addEventListener('change', () => { const on = input.checked; input.blur(); arrange(on); });
+  row.append(input);
+  return row;
+}
+
+async function arrange(on) {
+  const { rec } = state;
+  message('');
+  state.arranging = on;
+  render();
+  // a run or a save waits for this
+  const work = saved.then(() => ask(`api/arrange/${encodeURIComponent(rec)}`, { on }));
+  saved = work.catch(() => {});
+  try {
+    await work;
+    await refresh();
+  } catch (err) {
+    if (state.rec === rec) message(err.message);
+  } finally {
+    state.arranging = null;
+    render();
+  }
+}
+
 // How complete a search of only some photos was, compared with all of them (two flats)
 const QUICK = { 2: 'Takes about half as long and misses few objects.', 3: 'Misses some of the small objects.', 5: 'Finds about 8 of 10 objects in under half the time.', 10: 'For a first look: finds about half of the objects, with less exact boxes.' };
 
@@ -345,8 +374,10 @@ function stepBody({ id }) {
     case 'objects': return [say('Finds and outlines objects in each photo, joins them in 3D, names them and fits the boxes. Takes about 7 minutes for a flat.'),
       choice('Photos to search', 'every', [[1, 'All'], [2, 'Every 2nd'], [3, 'Every 3rd'], [5, 'Every 5th'], [10, 'Every 10th']]),
       ...(QUICK[state.options.every] ? [say(QUICK[state.options.every])] : []),
-      field('Only look for (English, with commas)', 'objects', { placeholder: 'everything usual' }, true), field('Check the names with the language model', 'names', { type: 'checkbox' })];
-    case 'check': return [say(rec.done.objects ? 'Select an object on the right or in the model. Changes are saved at once and can be undone; the robot gets them with the next upload.' : 'Find the objects first.')];
+      field('Only look for (English, with commas)', 'objects', { placeholder: 'everything usual' }, true), field('Check the names with the language model', 'names', { type: 'checkbox' }),
+      field('Fit the boxes to each other and to the walls', 'arrange', { type: 'checkbox' })];
+    case 'check': return [say(rec.done.objects ? 'Select an object on the right or in the model. Changes are saved at once and can be undone; the robot gets them with the next upload.' : 'Find the objects first.'),
+      ...(rec.done.objects ? [arrangeSwitch(), say('Closes the walls to square rooms, puts windows and pictures flat on them and removes doubles. Untick it if that looks wrong, for example under a sloping roof.')] : [])];
     default: {
       const out = [field('Name on the robot', 'name', { placeholder: rec.name, maxLength: 60 }, true),
         ...(rec.done.objects ? [field('With the objects: boxes, names, photos', 'with_objects', { type: 'checkbox' })] : []),
@@ -781,6 +812,7 @@ function save() {
 }
 
 function change(make) {
+  if (state.arranging != null) return;
   if (busyHere()) { message('Wait until the running step has finished.'); return; }
   state.undo.push({ names: { ...state.names }, deleted: [...state.deleted] });
   make();
@@ -796,8 +828,9 @@ function changed() {
 }
 
 function undo() {
+  if (busyHere() || state.arranging != null) return;
   const last = state.undo.pop();
-  if (!last || busyHere()) return;
+  if (!last) return;
   Object.assign(state, last);
   changed();
 }
