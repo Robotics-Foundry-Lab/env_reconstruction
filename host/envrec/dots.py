@@ -35,6 +35,7 @@ LOG = logging.getLogger('envrec.dots')
 CELL = 4.0              # m, the map moves between GPU and main memory in squares of this size
 MAX_BLOCKS = 200000     # of 8x8x8 voxels, 4 kB each, on the GPU before parts of the map move out
 SEE = 10.0              # m, how far photos are looked up in the map
+GREY = 0.35             # colour of the dots that only photos in the dark see
 
 
 def tensor(x) -> torch.Tensor:
@@ -263,7 +264,7 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
              best: int = 4, extra: int = 0):
     """Blends the best few photos per point: sharp, close, seen from the front, not hidden.
     extra: so many points at the end are not in NVBLOX's map.
-    Returns colours and a mask of the points that any photo sees."""
+    Returns colours, a mask of the points that any photo sees, and one of those in photos too dark to use."""
     w, h = rec.size
     K = rec.K
     half = K.copy()
@@ -272,6 +273,7 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
     score = torch.zeros(len(p), best)
     color = torch.zeros(len(p), best, 3)
     source = torch.zeros(len(p), best, dtype=torch.int32)
+    dark = np.zeros(len(p), bool)
     ref = np.median([f['sharpness'] for f in photos])
     near = Near(p)
     last = time.time()
@@ -299,7 +301,8 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
         u, v, z, cos = u[ok], v[ok], z[ok], cos[ok]
         s = min(f['sharpness'] / ref, 2.0) ** 2 * cos / z.clamp(min=0.5)
         image = rec.decode_photo(f['jpeg'])
-        if np.percentile(image, 95) < 40:       # the camera's exposure had not settled yet
+        if np.percentile(image, 95) < 40:       # lights off, or the camera's exposure had not settled yet
+            dark[some[ok.cpu().numpy()]] = True
             continue
         img = torch.tensor(image, device='cuda').permute(2, 0, 1)[None]
         grid = torch.stack([(u + 0.5) / w * 2 - 1, (v + 0.5) / h * 2 - 1], 1)[None, None]
@@ -330,7 +333,7 @@ def colorize(rec: Recording, photos: List[Dict], world: World, p: np.ndarray, n:
         gain /= gain.median()
     rgb = (color * gain[source.long()][..., None] * weight[..., None]).sum(1)
     rgb = (rgb / weight.sum(1).clamp(min=1e-9)[:, None]).clamp(0, 1)
-    return rgb.numpy(), seen.any(1).numpy()
+    return rgb.numpy(), seen.any(1).numpy(), dark
 
 
 def borrow(p: np.ndarray, n: np.ndarray, rgb: np.ndarray, seen: np.ndarray, extra: int, voxel: float):
@@ -344,14 +347,34 @@ def borrow(p: np.ndarray, n: np.ndarray, rgb: np.ndarray, seen: np.ndarray, extr
         have, need = np.nonzero(mine & seen)[0], np.nonzero(mine & ~seen)[0]
         if len(have) < count or not len(need):
             continue
-        away, j = cKDTree(p[have]).query(p[need], k=count, distance_upper_bound=reach, workers=-1)
-        away, j = away.reshape(len(need), -1), j.reshape(len(need), -1)
-        close = np.isfinite(away)
-        some = close.any(1)
-        color = np.where(close[..., None], rgb[have][np.where(close, j, 0)], np.nan)[some]
-        rgb[need[some]] = np.nanmedian(color, axis=1)
-        ok[need[some]] = True
+        tree, color = cKDTree(p[have]), rgb[have]
+        # some at a time: 150 neighbours each for the millions of floor dots of a building fill the memory
+        for k in range(0, len(need), 100000):
+            part = need[k:k + 100000]
+            away, j = tree.query(p[part], k=count, distance_upper_bound=reach, workers=-1)
+            away, j = away.reshape(len(part), -1), j.reshape(len(part), -1)
+            close = np.isfinite(away)
+            some = close.any(1)
+            around = np.where(close[..., None], color[np.where(close, j, 0)], np.nan)[some]
+            rgb[part[some]] = np.nanmedian(around, axis=1)
+            ok[part[some]] = True
     return ok, rgb
+
+
+def in_the_dark(p: np.ndarray, n: np.ndarray, rgb: np.ndarray, seen: np.ndarray, dark: np.ndarray, extra: int,
+                voxel: float):
+    """borrow(), and the walls of dark rooms stay: the depth camera needs no light. What only photos in the
+    dark see becomes grey, as well as what is next to it. Nearly black dots become a little brighter, or
+    they could not be told from the background of the 3D view."""
+    dark = dark & ~seen
+    grey = rgb.copy()
+    grey[dark] = GREY
+    ok, out = borrow(p, n, rgb, seen, extra, voxel)
+    late, there = borrow(p, n, grey, seen | dark, extra, voxel)
+    use = dark | (late & ~ok)
+    out[use] = there[use]
+    most = out.max(1, keepdims=True)
+    return ok | late, out + np.maximum(0.15 - 0.75 * most, 0)       # 0 -> 0.15, from 0.2 on unchanged
 
 
 def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 800, h: int = 450):
@@ -410,10 +433,10 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
 
     photos = posed_photos(rec, nodes, poses)
     # looked up on the surface itself, or the floor would hide its own dots
-    rgb, seen = colorize(rec, photos, world, p - height[:, None] * n, n, extra=len(thin))
-    if not seen.any():
+    rgb, seen, dark = colorize(rec, photos, world, p - height[:, None] * n, n, extra=len(thin))
+    if not (seen | dark).any():
         raise RuntimeError('No photo sees the scanned surface')
-    ok, rgb = borrow(p, n, rgb, seen, len(thin), voxel)
+    ok, rgb = in_the_dark(p, n, rgb, seen, dark, len(thin), voxel)
     p, rgb = p[ok].astype(np.float32), rgb[ok]
 
     out.mkdir(parents=True, exist_ok=True)
