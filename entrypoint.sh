@@ -56,9 +56,17 @@ DEPTH_RATE="${DEPTH_RATE:-7.5}"             # the PC pipeline uses at most 7.5 d
 # recorded raw: compressedDepth would cost the camera process a PNG encoding of every frame.
 DEPTH_IN=/camera0/realsense_splitter_node/output/depth
 DEPTH_OUT=/env_reconstruction/depth
+# The left and right infrared picture without the dot pattern: the PC can work out distances with sharper edges
+# from them. Adds about 5 MB/s; INFRARED_RATE=0 switches it off.
+INFRARED_RATE="${INFRARED_RATE:-7.5}"
+INFRARED=()
+if python3 -c "import sys; sys.exit(float('$INFRARED_RATE') <= 0)"; then
+    INFRARED=(/env_reconstruction/infra1 /env_reconstruction/infra2
+              /camera0/infra1/camera_info /camera0/infra2/camera_info)
+fi
 TOPICS=(
     /camera0/color/image_raw/compressed /camera0/color/camera_info
-    "$DEPTH_OUT" /camera0/depth/camera_info
+    "$DEPTH_OUT" /camera0/depth/camera_info "${INFRARED[@]}"
     # robot and camera poses
     /tf /tf_static
     # the path of the 2D SLAM with all loop closures applied (scan_monitor.py)
@@ -74,12 +82,19 @@ echo "Recording ${REC_ID}: ${TOPICS[*]}"
 THROTTLE=$(python3 -c "print(float('$DEPTH_RATE') * 1.15)")
 /opt/ros/humble/lib/topic_tools/throttle messages "$DEPTH_IN" "$THROTTLE" "$DEPTH_OUT" &
 THROTTLE_PID=$!
+PAIRS_PID=""
+if [ ${#INFRARED[@]} -gt 0 ]; then
+    /workspace/install/lib/env_reconstruction/infrared_pairs --ros-args \
+        -p rate:="$(python3 -c "print(float('$INFRARED_RATE'))")" &
+    PAIRS_PID=$!
+fi
 ros2 bag record -o "$REC_DIR/bag" -s mcap --max-cache-size 50000000 --polling-interval 500 \
     "${TOPICS[@]}" &
 BAG_PID=$!
 # Started directly, not through `ros2 run`, so the signals below reach the Python process
 /workspace/install/lib/env_reconstruction/scan_monitor --ros-args -p recording_dir:="$REC_DIR" \
-    -p min_free_gb:="$MIN_FREE_GB" -p depth_topic:="$DEPTH_OUT" &
+    -p min_free_gb:="$MIN_FREE_GB" -p depth_topic:="$DEPTH_OUT" \
+    -p depth_rate:="$DEPTH_RATE" -p infrared:="$([ -n "$PAIRS_PID" ] && echo true || echo false)" &
 MON_PID=$!
 
 stopping=""
@@ -98,14 +113,15 @@ done
 kill -INT "$BAG_PID" 2>/dev/null
 for _ in $(seq 250); do kill -0 "$BAG_PID" 2>/dev/null || break; sleep 0.1; done
 kill -0 "$BAG_PID" 2>/dev/null && echo "WARNING: the recorder did not close the bag in time"
-kill -INT "$MON_PID" "$THROTTLE_PID" 2>/dev/null
+kill -INT "$MON_PID" "$THROTTLE_PID" $PAIRS_PID 2>/dev/null
 for _ in $(seq 30); do kill -0 "$MON_PID" 2>/dev/null || break; sleep 0.1; done
-kill -KILL "$MON_PID" "$THROTTLE_PID" 2>/dev/null
+kill -KILL "$MON_PID" "$THROTTLE_PID" $PAIRS_PID 2>/dev/null
 rec_info ended now
 # What really arrived: a topic without messages means a sensor or node was not running
-python3 - "$REC_DIR" "${TOPICS[@]}" <<'PY' || true
+python3 - "$REC_DIR" "$DEPTH_RATE" "$INFRARED_RATE" "${TOPICS[@]}" <<'PY' || true
 import json, sys, yaml
-folder, topics = sys.argv[1], sys.argv[2:]
+folder, topics = sys.argv[1], sys.argv[4:]
+rates = {'/env_reconstruction/depth': float(sys.argv[2]), '/env_reconstruction/infra1': float(sys.argv[3])}
 info = yaml.safe_load(open(f'{folder}/bag/metadata.yaml'))['rosbag2_bagfile_information']
 seconds = max(info['duration']['nanoseconds'] / 1e9, 1e-3)
 count = {t['topic_metadata']['name']: t['message_count'] for t in info['topics_with_message_count']}
@@ -115,6 +131,10 @@ for t in topics:
 missing = [t for t in topics if not count.get(t)]
 if missing:
     print('WARNING: nothing was recorded from: ' + ' '.join(missing))
+for t, rate in rates.items():
+    if 0 < count.get(t, 0) < 0.7 * rate * seconds:
+        print(f'WARNING: only {count[t] / seconds:.1f} of {rate:.1f} pictures per second arrived from {t}: the '
+              'model will have gaps. Was the robot busy with something else?')
 path = f'{folder}/recording.json'
 rec = json.load(open(path))
 rec['missing_topics'] = missing

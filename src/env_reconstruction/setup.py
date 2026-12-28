@@ -20,6 +20,7 @@ setup(
     entry_points={
         'console_scripts': [
             'scan_monitor = env_reconstruction.scan_monitor:main',
+            'infrared_pairs = env_reconstruction.infrared_pairs:main',
         ],
     },
 )

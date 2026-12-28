@@ -20,6 +20,7 @@ services:
       # Leave this much free on the disk; the recording stops below it
       MIN_FREE_GB: ${MIN_FREE_GB:-10}
       DEPTH_RATE: ${DEPTH_RATE:-7.5} # depth images per second in the recording
+      INFRARED_RATE: ${INFRARED_RATE:-7.5} # infrared picture pairs per second, 0: none
       RMW_IMPLEMENTATION: "rmw_cyclonedds_cpp"
     volumes:
       - ../:/workspace:cached

@@ -77,12 +77,17 @@ class ScanMonitor(Node):
         depth_info = self.declare_parameter('depth_info', '/camera0/depth/camera_info').value
         # the throttled depth images that are recorded; raw=True: counted, never deserialized
         depth_topic = self.declare_parameter('depth_topic', '/env_reconstruction/depth').value
-        self.color, self.depth = Stream(), Stream()
+        self.depth_rate = float(self.declare_parameter('depth_rate', 7.5, number).value)
+        self.color, self.depth, self.pairs = Stream(), Stream(), Stream()
         self.depth_info = Stream()
         # sensor data QoS (best effort) also receives from reliable publishers
         self.create_subscription(CameraInfo, color_topic, self.color, qos_profile_sensor_data)
         self.create_subscription(CameraInfo, depth_info, self.depth_info, qos_profile_sensor_data)
         self.create_subscription(Image, depth_topic, self.depth, qos_profile_sensor_data, raw=True)
+        self.infrared = bool(self.declare_parameter('infrared', False).value)
+        if self.infrared:       # only complete pairs are passed on, so one of the two is enough
+            self.create_subscription(Image, '/env_reconstruction/infra2', self.pairs,
+                                     qos_profile_sensor_data, raw=True)
         # The graph comes 10 times a second and grows with the map: only the newest is kept, and it
         # is decoded only when it is stored
         self.graph = None
@@ -124,6 +129,7 @@ class ScanMonitor(Node):
         self.last_tick = now
         color_rate = self.color.take_rate(period)
         depth_rate = self.depth.take_rate(period)
+        pair_rate = self.pairs.take_rate(period)
         self.depth_info.count = 0
         self.depth.width, self.depth.height = self.depth_info.width, self.depth_info.height
         size = dir_size(self.dir)
@@ -134,6 +140,7 @@ class ScanMonitor(Node):
         self.get_logger().info(
             f'color {self.color.width}x{self.color.height} {color_rate:4.1f} Hz | '
             f'depth {self.depth.width}x{self.depth.height} {depth_rate:4.1f} Hz | '
+            + (f'infrared pairs {pair_rate:4.1f} Hz | ' if self.infrared else '') +
             f'bag {size / 1e9:.2f} GB (+{speed / 1e6:.1f} MB/s) | {free / 1e9:.0f} GB free')
 
         if self.graph and self.scans:
@@ -149,6 +156,13 @@ class ScanMonitor(Node):
         if self.color.total and not self.depth.total and now - self.started > 15:
             self.get_logger().warn('No depth images from the RealSense splitter: without '
                                    'them no 3D model can be built.')
+        elif self.depth.total and depth_rate < 0.7 * self.depth_rate and now - self.started > 25:
+            self.get_logger().warn(
+                f'Only {depth_rate:.1f} of {self.depth_rate:.1f} depth images per second arrive: '
+                'the model will have gaps. Drive slower, or stop other features.')
+        if self.infrared and not self.pairs.total and now - self.started > 15:
+            self.get_logger().warn('No infrared pictures from the RealSense splitter: the PC '
+                                   'can only use the distances of the camera.')
         if self.color.width and self.color.width < 1280:
             self.get_logger().warn(
                 f'Color is only {self.color.width}x{self.color.height}: set "Camera color '
