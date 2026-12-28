@@ -48,22 +48,24 @@ how the point cloud is made.
 4. Stop Environment Recording. The PC's page (`./envrec.sh gui`, section 2) and
    `./envrec.sh list` show it.
 
-What is recorded, only what the PC pipeline needs (about 8 MB/s, so 0.5 GB per minute):
+What is recorded, only what the PC pipeline needs (about 13 MB/s, so 0.8 GB per minute):
 
 | Topic | |
 |---|---|
 | `/camera0/color/image_raw/compressed`, `/camera0/color/camera_info` | JPEG color, 15 Hz |
 | `/env_reconstruction/depth`, `/camera0/depth/camera_info` | raw 16 bit depth, 7.5 Hz (`DEPTH_RATE`), throttled from the RealSense splitter's output, i.e. only frames with the IR emitter on |
+| `/env_reconstruction/infra1`, `/env_reconstruction/infra2`, `/camera0/infra1/camera_info`, `/camera0/infra2/camera_info` | left and right infrared picture without the IR dots, always both of the same moment, 7.5 pairs per second (`INFRARED_RATE`, 5 MB/s; 0 switches it off). The PC can work out [distances with sharper edges](#0-distances-from-the-infrared-pictures-optional) from them |
 | `/tf`, `/tf_static` | robot and camera poses |
 | `/env_reconstruction/slam_trajectory` | the path of the 2D SLAM (slam_toolbox) with every loop closure applied to the past, every 3 s; the last message counts |
 
-When the recording ends, the log lists messages and rate per topic and warns about missing topics.
+When the recording ends, the log lists messages and rate per topic and warns about missing topics, and if less than 70 % of the
+depth images or infrared pairs arrived: then parts of the way are missing in the model.
 Without `slam_trajectory` (Lidar SLAM off, or a recording from before it was stored) the live path is
 used instead. It jumps when a loop closes, so walls may appear twice.
 
 The container log (Shell or log tail on the feature card) shows every 10 s the image rates, the
 resolution, the bag size and the free disk space. It warns when no images arrive or the color is
-only 640x480. Below `MIN_FREE_GB` (10 GB) free on the disk, the recording stops itself.
+only 640x480, or when too few depth images arrive. Below `MIN_FREE_GB` (10 GB) free on the disk, the recording stops itself.
 
 Delete recordings you no longer need, they fill the robot's disk. Models built from them stay. The PC's
 page cannot do that yet:
@@ -120,6 +122,7 @@ Options (`./envrec.sh build --help`):
 |---|---|
 | `--voxel 0.03` | distance between the dots in m (default 0.02). Larger: smaller file and less memory for very big areas |
 | `--max-depth 3` | leave out what was farther away than this (default 4 m): fewer frayed edges |
+| `--distances infrared` | work out the distances from the camera's infrared pictures: [sharper edges, but slower and not more exact](#0-distances-from-the-infrared-pictures-optional) |
 | `--bag 0003/bag --no-upload` | build a bag copied by hand to `work/0003/bag` (the path is relative to `work/`), keep the result on the PC |
 | `./envrec.sh upload --robot ROBOT:8080 --recording ID --name NAME` | upload again / rename |
 | `./envrec.sh photos --recording ID` | adds the photos for [*Real photos*](#3-view-it-browser) to a model of an older version, takes seconds |
@@ -138,8 +141,8 @@ The page runs the same steps as `build`, one by one or all together, and shows w
 | Recording | the recordings on the robot and on this PC; downloads one |
 | Match the scans | only for merged scans: each scan in its colour, and photos with the details they have in common |
 | Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
-| Point cloud | the dots; spacing and depth range can be set |
-| Find objects | *Photos to search*: all, or only every 2nd to 10th for a quick result. Every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
+| Point cloud | the dots; spacing, depth range and the source of the distances can be set |
+| Find objects | *Swap with the earlier result* brings back the objects from before the last search, with your names and deletions, and again swaps them back; one earlier result is kept per scan, until the point cloud is built again. *Photos to search*: all, or only every 2nd to 10th for a quick result. Every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
 | Check objects | the 3D boxes, and a list with the objects of one kind in one row that unfolds; a click on its title minimizes it. Click an object to see its photos; rename it (F2 or double-click) or delete it (Del); Ctrl+Z undoes, deleted ones can be restored. *Min. confidence* hides unsure objects and can delete them together. *3D models* shows, if *Dots* is off, an [example model](#3-view-it-browser) at the place of each object |
 | Upload | sends the model with your changes to the robot, or without *With the objects* only the dots |
 
@@ -223,12 +226,12 @@ dot, the part it belongs to and when the camera first saw it) and `photo_*.jpg`,
 object: the surest detections from directions at least 10° apart, or if the robot saw it only from
 about one side, the photos that differ most.
 
-The first run downloads two models from Hugging Face into `work/.cache` (about 12 GB) and needs
+The first run downloads the models from Hugging Face into `work/.cache` (about 13 GB) and needs
 [`./envrec.sh login`](#2-build-the-dots-pc). They run one after the other and need up to 6 GB of free
 GPU memory; the analysis takes about 4.5 s per photo, 4 min
 for a room. With `--objects` the detector's words stay as they are.
 After that no internet is needed. Photos go only to your robot, never to the internet. **If your pipeline is older than
-this feature, or from before SAM 3**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
+this feature, or from before SAM 3 or Boxer**, run `./envrec.sh update --robot ROBOT:8080` and `./envrec.sh setup` first: the image
 needs new packages. SAM 3 also needs the `login` once.
 
 ## 3. View it (browser)
@@ -290,7 +293,7 @@ Settings in the panel (remembered by the browser):
 
 | Setting | |
 |---|---|
-| Show | **Dots**: the point cloud. **Boxes**: only the objects' boxes, the floor and the walls. **3D models**: also an example model of its kind in each box, such as a chair or a sofa. Its place, size and colour come from the scan, and usually the side it faces; its shape is not the real one. Objects without a model of their kind are plain blocks |
+| Show | **Dots**: the point cloud. **Boxes**: the objects' boxes together with the dots; untick *Dots with the boxes* for only the boxes, the floor and the walls. **3D models**: also an example model of its kind in each box, such as a chair or a sofa. Its place, size and colour come from the scan, and usually the side it faces; its shape is not the real one. Objects without a model of their kind are plain blocks |
 | Colour | **Photo**: colours from the camera images. **Height**: a colour scale from the floor up (legend top left). **Distance**: a heatmap of the distance from where you look, red is near and blue far; it follows the camera, also during **Play path**. **Parts**: floor, walls, ceiling and each object in its own colour |
 | Dot size | diameter of the dots; 1.5× their spacing closes the gaps |
 | Shading | Eye-Dome Lighting: darkens edges and steps in depth, so the shape reads without lights. Off shows the plain colours |
@@ -446,6 +449,26 @@ flowchart TB
     colour --> ply[("cloud.ply")]
 ```
 
+#### 0. Distances from the infrared pictures (optional)
+
+The camera measures distances by comparing its left and right infrared picture in small patches. That leaves holes and
+frayed edges. If the recording has these pictures, `stereo.py` can compare them again on the PC with
+[Fast-FoundationStereo](https://huggingface.co/nvidia/c-fast-foundationstereo), a neural network by NVIDIA that has learned what rooms look
+like: `--distances infrared`, or the switch in the step *Point cloud*. Compared on recordings 0002 and 0004:
+
+| | Camera (default) | Infrared pictures |
+|---|---|---|
+| Pixels with a distance | 88 to 91 % | 100 % |
+| Edges of table legs, bed posts, window frames | frayed | sharp |
+| Stray dots more than 4 cm below the floor | about 9,000 | 850 to 1,600 |
+| Scatter against the lidar at 2 to 3 m | 6 to 9 cm | 8 to 10 cm |
+| Lidar to the finished cloud, median | 3.0 cm | 3.0 to 3.6 cm |
+| Extra time per minute of recording | none | 2 to 3 min |
+
+So it looks cleaner, but is not more exact; walls far away can appear doubled. Build a scan both ways and keep what you like better.
+The distances are kept in `work/<recording>/infrared/`, so the second time is fast; you can delete that folder.
+Merged scans always use the distances of the camera. It needs 3.3 GB of GPU memory.
+
 #### 1. Fuse the depth images
 
 NVBLOX divides the room into cubes of 2 cm, the *voxels*. For each depth image it goes along
@@ -551,13 +574,29 @@ flowchart TB
    to, and each dot moves by up to 2 cm onto the surface of its own object, so surfaces get smooth and edges stay.
    Mirrors, TVs, monitors and windows can't be measured: they are holes, or show the room in the mirror. `panes.py` closes them flat. It looks for
    the upright plane through the frame or wall at the edge of the outline on which the outlines of all photos fall onto the
-   same place, and fills them there with the colours of the photo.
+   same place, and fills them there: mirrors and screens with the colours of the photo, windows with plain glass.
+   A window goes into the gap that it leaves: `windows.py` takes the plane, upright or a sloping roof, on which the photos
+   show the wall or frame all around the outline and nothing further back, and puts the edges where the dots end. A window
+   and the balcony door beside it become two objects, pieces of one window become one, and windows in one wall get one
+   plane and common heights. The glass is plain light blue with a white frame: a photo of what is outside would be a smear
+   on it. A window whose gap wasn't found is only kept if at least 5 photos surely show one. In the wall of
+   a window that was found, two photos (or a sure one) are enough for another if the wall has a clear hole there. What the cameras saw only through the glass (garden, house opposite,
+   reflections) is removed from the cloud, from 20 cm behind the wall on. What was also seen past the glass stays, such as
+   the next room behind a glass door, and what the robot drove through stays open. `cloud_nvblox.ply` keeps all dots.
 7. **The box** stands upright and follows the walls, unless a turned box fits clearly better. The
    outermost 1 % of the dots are ignored.
+8. **Hidden sides.** Of a cupboard seen only from the front the cloud has only the front, and the box around it is a few cm deep.
+   [Boxer](https://github.com/facebookresearch/boxer) by Meta has learned how large such things are: `boxer.py` gives it
+   each photo of a solid object with its outline and the dots around, and gets a whole box. A side moves outwards (never inwards, never
+   up) as far as 60 % of the photos agree that it goes on, but only through space that no photo looked through and no other solid
+   thing fills, and not through a wall: at most 1 m, or 2.2 m if 8 photos agree (a bed seen only from its foot end). What grows by more
+   than half a metre also shows that the room goes on there, see `close_walls()`. It is a guess: what no photo shows can't be checked. With *Fit the boxes…* off you see the measured boxes.
 8. **Closed rooms.** The walls that were seen are slanted by a degree or two and have gaps. `rooms.py` turns them to right
    angles, joins those less than 35 cm apart and closes the outline around what was scanned. Of outlines that fit about equally well, the one with
    the fewest corners wins: a rectangle, if it can be one. What was seen only through a window or in a mirror is no room.
    So a wall can be some 10 cm off the dots; measure on the dots, not on the walls.
+   The scan also stores from where each dot was first seen: where the camera looked through there is no inner wall, so the edge
+   of a table or shelf doesn't become one. A room that was never entered and shows almost no floor is left out.
 9. **Boxes that fit together.** `arrange.py` knows how things stand in a home. Doubles become one object, and the doors of a
    cupboard belong to it. Pictures, mirrors, windows, doors, curtains and radiators are put flat on their wall if it is less than 40 cm away. Cupboards and
    shelves stand with their back at it. What can't be is dropped, such as a window of 10 cm or a plant outside of the rooms. The log names each one.
@@ -565,6 +604,9 @@ flowchart TB
    Reflections go, too: if the photos see an object through a TV or mirror and its dots lie on or behind the glass, it is removed, and one that is
    only partly there gets a smaller box. For windows it must be 15 cm behind, as plants on the sill are real. This needs a pane that was closed flat (step 6):
    what is behind an opening that was taken for a mirror stays.
+   A window whose gap was found stays exactly there, and the wall is moved to it, as its frame was measured well. If it reaches past the
+   corner of the room, the corner moves too, unless the other wall has a window itself: then the window is cut. If the dots
+   of the other wall end less than 75 cm before the window, the wall goes on up to it, unless photos look through there.
    A window in a sloping roof stays as it was measured: the rules know only upright walls, and a box can't be tilted.
    The boxes as they were found stay in `raw/`, and `--off` brings them back.
 
@@ -603,6 +645,7 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | File in `host/envrec/` | |
 |---|---|
 | `bagdata.py`, `geometry.py` | read the bag, look up TF poses, choose the photos |
+| `stereo.py` | distances from the infrared pictures, and where they are kept |
 | `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
 | `refine.py` | `refine()` fits the path to the depth images and measures the errors of the camera |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
@@ -612,7 +655,10 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `arrange.py` | `arrange()` fits the boxes to each other and to the walls, `upright_box()` |
 | `measured.py` | `Measured` compares dots with the depth images, `missing()` adds parts, `smooth()` the surfaces |
 | `panes.py` | `close_panes()` fills mirrors, screens and windows |
+| `windows.py` | `gap()`: where a window ends, `line_up()`: windows of one wall, `behind()`: the dots that were only seen through one |
+| `boxer.py` | `fill_in()`: how large the objects are where no photo shows them |
 | `objects.py` | `Finder`: SAM 3 and the `WORDS` it looks for |
+| `models.py` | the folder of a model in `work/.cache`, so that no start needs internet; downloads it on the first run |
 | `names.py` | `Namer`: the question to the vision language model, `SAME` for words that mean the same |
 | `merge.py` | `match()` two recordings, `bend()` the common pose graph, `Merged` reads like a single recording |
 | `export.py`, `robot.py` | write `cloud.ply`, download and upload |
@@ -622,11 +668,12 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 ```
 .devcontainer/          robot container (ROS 2 Humble): rosbag2 mcap, topic_tools
 entrypoint.sh           one recording per container start
-src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; writes recording.json
+src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; writes recording.json.
+                        infrared_pairs: passes on infrared pictures of the same moment
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, path, refine, dots, thin, scene, rooms, arrange, measured, panes, objects, names, export, robot, gui);
+                        envrec.sh, envrec/ (bagdata, stereo, path, refine, dots, thin, scene, rooms, arrange, measured, panes, windows, boxer, objects, models, names, export, robot, gui);
                         envrec/web/: page of the GUI. web/scans/ and robot.css are copies of feature_manager's,
                         view.html is its 3D Scans tab
 docs/                   figures of this README and the script that draws them
@@ -643,11 +690,11 @@ set under `reconstruction:` in `features.yml`.
   blurry ghosts.
 - What the depth camera never saw or can't measure is missing: behind furniture,
   black surfaces, anything beyond 4 m. Mirrors, screens and windows are closed only if they were found as objects and their outlines
-  from several photos agree; their surface is a guess from the photos, not measured. Edges seen only briefly from far away look frayed.
+  from several photos agree; their surface is a guess from the photos, not measured. Behind a window that wasn't found or closed, the dots stay. Edges seen only briefly from far away look frayed.
 - The camera sits 12 cm above the floor, pitched 15° up. Table tops and anything high up were
   seen only from below.
-- Objects are guesses: some are missed, named wrongly or found twice, and a box holds only what the
-  camera saw, so it is smaller than the real thing if its back was never seen. Beds and sofas get a rough box.
+- Objects are guesses: some are missed, named wrongly or found twice, and the hidden sides of a box
+  are a guess of Boxer, or missing if it wasn't sure: then the box is smaller than the real thing. Beds and sofas get a rough box.
 - Wall lengths on the floor plan are those of the scanned part, in steps of 4 cm. Slanted or round walls
   become steps, and at ragged ends of the scan (windows, dashed edges) the outline is only a guess.
 - A recording cut off by a power loss has no `metadata.yaml` and is listed as *not closed*. The

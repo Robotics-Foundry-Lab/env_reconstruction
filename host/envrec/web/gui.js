@@ -58,7 +58,7 @@ const state = {
   names: {}, deleted: [], undo: [], selected: null, sure: 0, renaming: null,
   open: new Set(), folded: false,   // kinds of objects unfolded in the list; the list minimized
   finds: [], given: [], photo: null, findView: 'photos',
-  options: { voxel: 0.02, max_depth: 4, objects: '', names: true, arrange: true, every: 1, name: null, with_objects: true },
+  options: { voxel: 0.02, max_depth: 4, infrared: false, objects: '', names: true, arrange: true, every: 1, name: null, with_objects: true },
   page: 'steps',
   models: true,           // example objects in the boxes while the dots are hidden
 };
@@ -302,6 +302,36 @@ function arrangeSwitch() {
   return row;
 }
 
+// The search before the last one is kept with its changes: the two can be swapped back and forth
+function restoreButton(rec) {
+  if (!rec.previous) return [];
+  const { time, objects, changes } = rec.previous;
+  const when = new Date(time * 1000).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
+  const button = el('button', 'btn sm', rec.done.objects ? 'Swap with the earlier result' : 'Bring back the earlier result');
+  Object.assign(button, { type: 'button', name: 'restore', disabled: busyHere() || state.restoring || state.arranging != null });
+  button.addEventListener('click', restore);
+  return [el('p', '', `Earlier result, from ${when}: ${objects} objects${changes ? `, ${changes} of them changed by you` : ''}.`), button];
+}
+
+async function restore() {
+  const { rec } = state;
+  message('');
+  state.restoring = true;
+  render();
+  const work = saved.then(() => ask(`api/restore/${encodeURIComponent(rec)}`, {}));
+  saved = work.catch(() => {});       // a run or a save waits for this
+  try {
+    await work;
+    if (state.rec === rec) Object.assign(state, { finds: [], given: [], photo: null });
+    await refresh();
+  } catch (err) {
+    if (state.rec === rec) message(err.message);
+  } finally {
+    state.restoring = false;
+    render();
+  }
+}
+
 async function arrange(on) {
   const { rec } = state;
   message('');
@@ -370,12 +400,14 @@ function stepBody({ id }) {
         ['Jumps over 2 cm in the live path', state.path.jumps], ['Corrected by, median', cm(state.path.moved.median)], ['Corrected by, at most', cm(state.path.moved.max)]])] : [])];
     case 'cloud': return [say('NVBLOX fuses the depth images along the corrected path; the photos give the colours.'),
       field('Dot spacing in m', 'voxel', { type: 'number', min: 0.01, max: 0.1, step: 0.005 }), field('Use depth up to, in m', 'max_depth', { type: 'number', min: 1, max: 10, step: 0.5 }),
-      ...(rec.done.cloud ? [facts([['Depth images', rec.meta.depth_images], ['Photos', rec.meta.images], ['Poses', rec.meta.poses]])] : [])];
+      ...(rec.infrared ? [field('Distances from the infrared pictures', 'infrared', { type: 'checkbox' }),
+        say('Sharper edges and no holes, but not more exact. Takes 2 to 3 minutes more per minute of recording, the first time.')] : []),
+      ...(rec.done.cloud ? [facts([['Depth images', rec.meta.depth_images], ['Distances', rec.meta.distances === 'infrared' ? 'Infrared pictures' : 'Camera'], ['Photos', rec.meta.images], ['Poses', rec.meta.poses]])] : [])];
     case 'objects': return [say('Finds and outlines objects in each photo, joins them in 3D, names them and fits the boxes. Takes about 7 minutes for a flat.'),
       choice('Photos to search', 'every', [[1, 'All'], [2, 'Every 2nd'], [3, 'Every 3rd'], [5, 'Every 5th'], [10, 'Every 10th']]),
       ...(QUICK[state.options.every] ? [say(QUICK[state.options.every])] : []),
       field('Only look for (English, with commas)', 'objects', { placeholder: 'everything usual' }, true), field('Check the names with the language model', 'names', { type: 'checkbox' }),
-      field('Fit the boxes to each other and to the walls', 'arrange', { type: 'checkbox' })];
+      field('Fit the boxes to each other and to the walls', 'arrange', { type: 'checkbox' }), ...restoreButton(rec)];
     case 'check': return [say(rec.done.objects ? 'Select an object on the right or in the model. Changes are saved at once and can be undone; the robot gets them with the next upload.' : 'Find the objects first.'),
       ...(rec.done.objects ? [arrangeSwitch(), say('Closes the walls to square rooms, puts windows and pictures flat on them and removes doubles. Untick it if that looks wrong, for example under a sloping roof.')] : [])];
     default: {
@@ -544,7 +576,8 @@ async function run(steps, options = {}) {
   const edits = state.deleted.length + Object.keys(state.names).length;
   if (steps.some((s) => ['match', 'cloud', 'objects'].includes(s)) && rec.done.objects) {
     const lost = edits ? `your ${edits} changes to the objects` : steps.includes('objects') ? null : 'the objects that were found';
-    if (lost && !confirm(`This removes ${lost}. Continue?`)) return;
+    const kept = steps.includes('objects') && !steps.some((s) => ['match', 'cloud'].includes(s)) && 'previous' in rec;
+    if (lost && !confirm(kept ? `This replaces the objects and ${lost}. They are kept as the earlier result until the search after this one. Continue?` : `This removes ${lost}. Continue?`)) return;
   }
   message('');
   try {
@@ -812,7 +845,7 @@ function save() {
 }
 
 function change(make) {
-  if (state.arranging != null) return;
+  if (state.arranging != null || state.restoring) return;
   if (busyHere()) { message('Wait until the running step has finished.'); return; }
   state.undo.push({ names: { ...state.names }, deleted: [...state.deleted] });
   make();

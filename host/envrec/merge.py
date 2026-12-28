@@ -510,7 +510,10 @@ class Photo(bytes):
 class Merged:
     """Several matched recordings that read like one, see bagdata.Recording."""
 
-    def __init__(self, folder: Path, max_photos: Optional[int] = None):
+    def __init__(self, folder: Path, max_photos: Optional[int] = None, distances: str = 'camera'):
+        if distances != 'camera':
+            raise SystemExit('Merged scans can only use the distances of the camera')
+        self.distances = distances
         data = json.loads((folder / 'merge.json').read_text())
         if not data.get('recordings'):
             raise SystemExit('These recordings are not matched yet')

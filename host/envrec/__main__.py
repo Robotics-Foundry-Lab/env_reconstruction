@@ -119,7 +119,7 @@ def cmd_build(args):
     from .dots import build
     model = root / MODEL
     LOG.info('== NVBLOX on %s', torch.cuda.get_device_name(0))
-    result = build(bag, model, voxel=args.voxel, max_depth=args.max_depth)
+    result = build(bag, model, voxel=args.voxel, max_depth=args.max_depth, distances=args.distances)
     p = result['points']
     lo, hi = np.percentile(p, 1, axis=0), np.percentile(p, 99, axis=0)
     (model / 'meta.json').write_text(json.dumps({
@@ -137,6 +137,7 @@ def cmd_build(args):
         'depth_images': result['depth_images'],
         'voxel': args.voxel,
         'max_depth': args.max_depth,
+        'distances': args.distances,
         'build_minutes': round(result['minutes'], 1),
         # camera positions and viewing directions in recording order, for "Fly camera path"
         'photos': True,         # photo_<number>.jpg for each of them
@@ -144,6 +145,7 @@ def cmd_build(args):
                  for T in result['cameras']],
     }))
     scene.clear(model)  # of an earlier build, it doesn't fit the new dots
+    scene.forget_previous(model)
     if not args.no_scene:
         torch.cuda.empty_cache()  # NVBLOX is done, the object detector needs the memory
         analyse(args, bag, model)
@@ -182,14 +184,14 @@ def cmd_arrange(args):
 
 
 def cmd_photos(args):
-    from .bagdata import open_recording
+    from .bagdata import distances_of, open_recording
     from .path import built_path, posed_photos
     from .scene import add_photos
     root = Path(args.work) / args.recording
     model = root / MODEL
     if not (model / 'cloud.ply').exists():
         raise SystemExit(f'{model} has no model: run build first')
-    rec = open_recording(root / 'bag')
+    rec = open_recording(root / 'bag', distances=distances_of(model))
     photos = posed_photos(rec, *built_path(rec, model))
     if len(photos) != len(json.loads((model / 'meta.json').read_text())['path']):
         raise SystemExit('The model was built from other photos: run build again')
@@ -242,6 +244,10 @@ def main(argv=None):
                     help='distance between dots in m (default 0.02; the live map has 0.05)')
     bp.add_argument('--max-depth', type=float, default=4.0,
                     help='ignore depth beyond this distance in m (default 4)')
+    bp.add_argument('--distances', choices=('camera', 'infrared'), default='camera',
+                    help='camera: as the depth camera measured them (default). infrared: worked out here from '
+                         'its two infrared pictures: sharper edges and no holes, but 2 to 3 min more per '
+                         'minute of recording')
     bp.add_argument('--no-upload', action='store_true')
     bp.add_argument('--no-scene', action='store_true', help='only the dots, no floor, walls, objects')
     an = sub.add_parser('analyse', help='find floor, walls and objects in a built model, upload')

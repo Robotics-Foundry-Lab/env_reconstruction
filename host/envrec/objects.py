@@ -11,6 +11,8 @@ from typing import Dict, Iterable, List
 
 import numpy as np
 
+from .models import local
+
 LOG = logging.getLogger('envrec.objects')
 MODEL = 'facebook/sam3'
 # The words only have to find the things, names.py names them
@@ -43,8 +45,9 @@ class Finder:
         self.words = words or WORDS
         self.min_score = min_score
         LOG.info('Loading %s (%s)', MODEL, self.device)
-        self.read = Sam3Processor.from_pretrained(MODEL)
-        self.prepare(Sam3Model.from_pretrained(MODEL),
+        folder = local(MODEL)
+        self.read = Sam3Processor.from_pretrained(folder)
+        self.prepare(Sam3Model.from_pretrained(folder),
                      self.read(text=self.words, return_tensors='pt'))
 
     def prepare(self, model, text):

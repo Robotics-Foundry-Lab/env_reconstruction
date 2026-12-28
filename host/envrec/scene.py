@@ -5,7 +5,8 @@
      several photos are merged into one object, and the photos vote on every dot
   3. names.py looks at the best photos of each object and names it; pieces of one thing are joined
   4. floor, walls and ceiling are fitted as planes to what is not furniture
-  5. mirrors, screens and windows, which the depth camera can't measure, are closed, see panes.py
+  5. mirrors, screens and windows, which the depth camera can't measure, are closed, see panes.py;
+     what was only seen through a window is removed, see windows.py
   6. each object gets an upright box, turned to fit
   7. the boxes are made to fit together and to the walls, see arrange.py
 
@@ -21,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
@@ -34,21 +36,24 @@ from scipy.ndimage import label as label_cells
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from .arrange import arrange, upright_box
-from .bagdata import open_recording
+from .arrange import arrange, kind, STORAGE, upright_box
+from .bagdata import distances_of, open_recording
 from .export import write_cloud, write_photos
 from .geometry import invert, Near, rotation_angle, visited
 from .measured import Measured, missing, smooth, tidy, tolerance
 from .panes import close_panes
+from .windows import behind, box_of, up_to_window
 from .path import built_path, parts_of, posed_photos
 
 LOG = logging.getLogger('envrec.scene')
 
 MEASURED_CLOUD = 'cloud_nvblox.ply'     # as NVBLOX made it, if the analysis added to cloud.ply
+PREVIOUS = 'previous'           # folder of the analysis before this one, see restore()
 OTHER, FLOOR, WALL, CEILING, FIRST_OBJECT = 0, 1, 2, 3, 10
 OBJECT_PHOTOS = 15              # searched for objects per 2 m x 2 m that the camera was in, at least 200
 VIEWS = 3                       # photos per object for the web UI
 VIEW_ANGLES = (30, 20, 10)      # deg: they look from directions this far apart, the first that gives enough
+SURE_WINDOW = 5     # photos that must show a window if no gap for it was found
 SURE_FIND = 0.6    # score from which the detector's word counts more than an unsure other name
 NEAR_WALL = 0.05   # m: dots this close to a wall belong to it, not to the furniture before it
 # Things that are part of a wall or lie flat on the floor: they keep the dots of that surface
@@ -87,6 +92,15 @@ def normals(p: np.ndarray, eyes: np.ndarray, k: int = 20) -> np.ndarray:
         n[a:a + 500000] = vec[:, :, 0]
     to_eye = eyes[cKDTree(eyes).query(p, workers=-1)[1]] - p
     return n * np.where(np.einsum('ij,ij->i', n, to_eye) < 0, -1, 1)[:, None]
+
+
+# How far apart the pieces of a thing may be, m: half as far as the largest one is long, within these limits.
+# What often stands behind other things may have larger gaps, and glass has no dots between its frame
+GAP = (0.25, 0.5)
+UPRIGHT_GAP = 1.0
+HIDDEN_GAP = {'sofa': 1.5, 'bed': 1.5, 'desk': 1.0, 'table': 1.0, 'rug': 1.0, 'window': 1.0, 'mirror': 1.0,
+              'chair': 0.4, 'office chair': 0.4, 'armchair': 0.4,
+              **{word: 0.6 for word in STORAGE | {'curtain', 'radiator'}}}
 
 
 class View:
@@ -146,6 +160,27 @@ def pieces(p: np.ndarray, reach: float) -> np.ndarray:
     return rank[piece]
 
 
+def together(p: np.ndarray, piece: np.ndarray, keep: np.ndarray, label: str) -> np.ndarray:
+    """Which of the pieces to keep are near enough to the largest one, or to another that is, to be the same
+    thing. What a mask showed through a door or between chair legs can be metres away from it. Above and below
+    it more is allowed: a lamp's pole is easily missed."""
+    keep = keep.copy()
+    main = p[piece == 0]
+    reach = HIDDEN_GAP.get(kind(label)) or float(np.clip(0.5 * np.ptp(main, axis=0).max(), *GAP))
+    left, new = {int(k) for k in np.nonzero(keep)[0]} - {0}, [main]
+    low, high = main.min(0) - (0.05, 0.05, UPRIGHT_GAP), main.max(0) + (0.05, 0.05, UPRIGHT_GAP)
+    over = {k for k in left if np.all((p[piece == k] > low) & (p[piece == k] < high), axis=1).mean() > 0.9}
+    new += [p[piece == k] for k in over]
+    left -= over
+    while left and new:
+        tree = cKDTree(np.concatenate(new))
+        near = [k for k in left if tree.query(p[piece == k], distance_upper_bound=reach)[0].min() < reach]
+        new = [p[piece == k] for k in near]
+        left -= set(near)
+    keep[list(left)] = False
+    return keep
+
+
 def alike(a: str, b: str) -> bool:
     return a == b or any(a in group and b in group for group in ALIKE)
 
@@ -195,6 +230,13 @@ class Found(NamedTuple):
     rough: bool         # the mask is only a box, see WHOLE_BOX
 
 
+def around(packed: np.ndarray, size) -> Tuple[int, int, int, int]:
+    """x0 y0 x1 y1 of a packed mask."""
+    w, h = size
+    x, y, wide, high = cv2.boundingRect(np.unpackbits(packed, count=w * h).reshape(h, w))
+    return x, y, x + wide, y + high
+
+
 class Thing:
     """An object, seen in one or more photos."""
 
@@ -207,6 +249,7 @@ class Thing:
         self.photos: List[int] = []
         self.scores: List[float] = []
         self.found: List[Found] = []
+        self.glass = None                       # of a window, see windows.py
 
     def count(self, dots, votes):
         where = np.union1d(self.where, dots)
@@ -284,9 +327,11 @@ class Boxes:
 
 
 def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
-           find: Callable[[Dict], List[Dict]], room: np.ndarray, measured=None) -> List[Thing]:
+           find: Callable[[Dict], List[Dict]], room: np.ndarray, measured=None,
+           windows: Optional[List] = None) -> List[Thing]:
     """One Thing per real object from the detections of all photos. room: dots of floor and walls.
-    measured: depth images to compare with, see measured.py."""
+    measured: depth images to compare with, see measured.py. windows: gets every window in a photo, also
+    those that are no thing, as the cloud has no dots in a clean gap."""
     things, sees, near, boxes = [], [], Near(p), Boxes()
     here = np.zeros(len(p), bool)               # marks the dots of one find or thing at a time
     last = time.time()
@@ -307,6 +352,8 @@ def gather(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, voxel: float,
         for d in sorted(box_masks(find(photo)), key=lambda d: -d['score']):
             # without floor and walls: they would connect a thing with others far behind it
             dots = lift(p, view if d['label'] in FLAT else free, d['mask'], voxel, bool(measured))
+            if windows is not None and d['label'] == 'window':
+                windows.append(Found(k, np.packbits(d['mask']), 'window', d['score'], dots, False))
             if len(dots) < 30:
                 continue
             here[dots] = True
@@ -625,12 +672,14 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
             stamps: np.ndarray, depth_K: np.ndarray, depth_size, voxel: float, max_depth: float,
             find: Optional[Callable[[Dict], List[Dict]]] = None,
             max_photos: Optional[int] = None, name: Optional[Callable] = None, every: int = 1,
-            color: Optional[np.ndarray] = None, depths: Optional[Callable] = None):
+            color: Optional[np.ndarray] = None, depths: Optional[Callable] = None,
+            hidden: Optional[Callable] = None):
     """find: gives the detections {'label', 'score', 'mask' [h,w]} in a photo, see objects.py.
     name: names a thing from its photos, see give_names(); without it the detector's words stay.
     every: search only every 2nd, 3rd, ... photo for a quick result.
     color, depths: colours of the dots, and gives the Measured of the photos that are searched. With
     them, what the cloud misses is added to it.
+    hidden: finds out how large the objects are where no photo shows them, see boxer.py.
     Returns the scene, segment and "first seen" of each dot, and the dots and their colours."""
     n = normals(p, poses[:, :3, 3])
 
@@ -658,8 +707,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
             LOG.info('Quick result: only every %d. photo is searched, %d in total', every, len(use))
         room = is_floor | (n[:, 2] < -0.35) & (p[:, 2] > floor_z + 1.2)
         room |= near_wall(p, fit_walls(p, n, ~is_floor, floor_z, voxel), NEAR_WALL)
-        measured = depths(use) if depths else None
-        things = gather(p, use, K, size, voxel, find, room, measured)
+        measured, gaps = depths(use) if depths else None, []
+        things = gather(p, use, K, size, voxel, find, room, measured, gaps)
         if name:
             things = give_names(p, things, use, size, voxel, name, every > 1)
     # Furniture fronts are upright planes too: walls are fitted without the identified furniture
@@ -684,19 +733,41 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
         def sees(k):
             view = View(p, near, use[k]['T'], K, size, voxel)
             return view.index, view.u.astype(int), view.v.astype(int)
-        flat, flat_color, flat_n = close_panes(p, color, n, things, use, K, size, voxel, room_angle(walls),
-                                               sees, measured.decode, lambda t: enough(t, every > 1))
+        flat, flat_color, flat_n, windows, smear = close_panes(
+            p, color, n, things, use, K, size, voxel, room_angle(walls), sees, measured.decode,
+            lambda t: enough(t, every > 1), poses[:, :3, 3], gaps)
         p, color, n = np.r_[p, flat], np.r_[color, flat_color], np.r_[n, flat_n]
         added += len(flat)
         segment = np.append(segment, np.zeros(added, segment.dtype))
         is_floor, is_wall = [np.append(x, np.zeros(added, bool)) for x in (is_floor, is_wall)]
+        gone = behind(p, windows, poses, depth_K, depth_size, max_depth,
+                      lambda T: View(p, near, T, depth_K, depth_size, voxel, max_depth=max_depth).index)
+        gone[:len(smear)] |= smear
+        if gone.any():
+            LOG.info('%d dots removed that were only seen through or in %d windows', gone.sum(), len(windows))
+            for w in walls:         # those of the house opposite
+                here = near_wall(p, [w], NEAR_WALL)
+                w['gone'] = gone[here].mean() if here.any() else 0
+            walls = [w for w in walls if w['gone'] < 0.6]
+            left = np.cumsum(~gone) - 1
+            for t in things:
+                t.dots = left[t.dots[~gone[t.dots]]]
+            p, color, n, segment, is_floor, is_wall = [x[~gone] for x in (p, color, n, segment, is_floor, is_wall)]
+        more, more_color, more_n = up_to_window(p, color, walls, windows, use, measured.off, voxel)
+        p, color, n = np.r_[p, more], np.r_[color, more_color], np.r_[n, more_n]
+        segment = np.append(segment, np.full(len(more), WALL, segment.dtype))
+        is_floor, is_wall = np.append(is_floor, np.zeros(len(more), bool)), np.append(is_wall, np.ones(len(more), bool))
 
     yaw, objects = room_angle(walls), []
     # small things are written last: the plant on the table stays a plant
     for t in sorted(things, key=lambda t: -len(t.dots)):
         word, flat = t.word, t.word in FLAT
         i = t.dots if flat else t.dots[~is_floor[t.dots] & ~is_wall[t.dots]]
-        if len(i) < 25 or not enough(t, every > 1):
+        if len(i) < 25 or t.glass is None and not enough(t, every > 1):
+            continue
+        if word == 'window' and measured and t.glass is None and not (
+                len(t.photos) >= SURE_WINDOW and np.mean(sorted(t.scores)[-5:]) >= SURE_FIND):
+            LOG.info('  A window in %d photos is left out: no gap for it was found', len(t.photos))
             continue
         piece = pieces(p[i], 5 * voxel)
         count = np.bincount(piece)
@@ -705,8 +776,8 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
             low, high = p[i[piece == 0], :2].min(0) - 0.05, p[i[piece == 0], :2].max(0) + 0.05
             inside = np.all((p[i, :2] > low) & (p[i, :2] < high), axis=1)
             keep |= (count >= 10) & (np.bincount(piece, inside) > 0.9 * count)
-        i = i[keep[piece]]
-        box = upright_box(p[i], yaw, floor_z)
+        i = i[together(p[i], piece, keep, word)[piece]]
+        box = t.glass and box_of(t.glass) or upright_box(p[i], yaw, floor_z)
         if max(box['size']) < 0.08:
             continue
         score = float(np.mean(sorted(t.scores)[-5:]))
@@ -723,6 +794,11 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
             kept[kept.index(rival)] = o
     for k, o in enumerate(kept):
         segment[o['dots']] = FIRST_OBJECT + k
+    if hidden and kept:
+        near = Near(p)
+        for o in kept:
+            o['found'] = [(f.photo, around(f.mask, size)) for f in o['thing'].found]
+        hidden(kept, p, use, lambda k: View(p, near, use[k]['T'], K, size, voxel))
     total: Dict[str, int] = {}
     for o in kept:
         total[o['label']] = total.get(o['label'], 0) + 1
@@ -736,6 +812,12 @@ def analyse(p: np.ndarray, photos: List[Dict], K: np.ndarray, size, poses: np.nd
                        'center': np.round(o['center'], 3).tolist(),
                        'size': np.round(o['size'], 3).tolist(), 'yaw': round(float(o['yaw']), 4),
                        'views': pick_views(o['thing'], o['dots'], o['center'], use, size)})
+        if 'whole' in o:                        # arrange.py makes the box so large
+            w = o['whole']
+            listed[-1]['whole'] = {'center': np.round(w['center'], 3).tolist(), 'size': np.round(w['size'], 3).tolist(),
+                                   'yaw': round(float(w['yaw']), 4), 'photos': w['photos']}
+        if o['thing'].glass is not None:        # its place is known, arrange.py doesn't move it
+            listed[-1]['glass'] = 'upright' if box_of(o['thing'].glass) else 'roof'
 
     cell = np.unique(np.floor(p[segment == FLOOR][:, :2] / 0.05).astype(int), axis=0)
     level_top = p[(segment == CEILING) & (n[:, 2] < -0.95), 2]
@@ -766,16 +848,17 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
     fit: the boxes to each other and to the walls, see arrange_model()."""
     t0 = time.time()
     meta = json.loads((model / 'meta.json').read_text())
+    keep_previous(model)
     clear(model)                    # the dots as NVBLOX made them
     p, color = read_cloud(model / 'cloud.ply')
-    rec = open_recording(bag)
+    rec = open_recording(bag, distances=distances_of(model))
     nodes, poses = built_path(rec, model)
     photos = posed_photos(rec, nodes, poses)
     if len(photos) != len(meta['path']):
         LOG.warning('The model was built from %d photos, the recording gives %d: is it the same?',
                     len(meta['path']), len(photos))
     steps = Steps(model.parent / 'steps')
-    find = name = None
+    find = name = finder = namer = None
     if objects:
         try:
             from .objects import Finder, clean_words
@@ -790,8 +873,6 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
             LOG.warning('No objects, only floor and walls: SAM 3 did not load. The first time it needs '
                         'internet and ./envrec.sh login; after an update ./envrec.sh setup. %s', err)
     if find and names and not words:            # words that were asked for stay as they are
-        namer = None
-
         def name(views, guess):
             nonlocal namer, finder
             if namer is None:
@@ -803,6 +884,20 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
             answer = namer([(rec.decode_photo(f['jpeg']), m) for f, m in views], guess)
             steps.name(guess, *answer)
             return answer
+
+    def hidden(things, dots, use, look):
+        nonlocal namer, finder
+        import torch
+        from . import boxer
+        finder = namer = None                   # their memory is needed
+        torch.cuda.empty_cache()
+        try:
+            LOG.info('== How large the objects are where no photo shows them (Boxer)')
+            count = boxer.fill_in(things, kind, dots, use, rec.K, rec.size, look, rec.decode_photo, boxer.load())
+            LOG.info('%d objects have hidden sides', count)
+        except (ImportError, OSError, RuntimeError) as err:     # an old image, or no internet on the first run
+            LOG.warning('The boxes end where the photos do: Boxer did not load. The first time it needs internet, '
+                        'after an update ./envrec.sh setup. %s', err)
     info, parts = rec.depth_info, parts_of(rec) or [len(poses)]
     scene, segment, seen, new_p, new_color = analyse(
         p, photos, rec.K, rec.size, poses, np.array([n['stamp'] for n in nodes]),
@@ -810,7 +905,7 @@ def run(bag: Path, model: Path, words: Optional[List[str]] = None, objects: bool
         meta.get('max_depth', 4.0), find, name=name, every=every,
         max_photos=sum(max(200, OBJECT_PHOTOS * visited(poses[a:b])) for a, b in zip(
             np.cumsum([0, *parts]), np.cumsum(parts))),
-        color=color / 255.0, depths=lambda use: Measured(rec, nodes, poses, use))
+        color=color / 255.0, depths=lambda use: Measured(rec, nodes, poses, use), hidden=find and hidden)
     if find:
         (model / 'cloud.ply').replace(model / MEASURED_CLOUD)
         write_cloud(model / 'cloud.ply', new_p.astype(np.float32), new_color)
@@ -882,6 +977,72 @@ def clear(model: Path):
         file.unlink(missing_ok=True)
 
 
+def take_away(model: Path, to: Path):
+    """Move the analysis of this model, with the changes made to it, into a folder of its own. What is left is
+    the model as NVBLOX made it."""
+    to.mkdir()
+    scene, edits = json.loads((model / 'scene.json').read_text()), read_edits(model)
+    (to / 'info.json').write_text(json.dumps({
+        'time': (model / 'scene.json').stat().st_mtime, 'objects': len(scene['objects']),
+        'changes': len(edits['names']) + len(edits['deleted'])}))
+    if (model / MEASURED_CLOUD).exists():
+        (model / 'cloud.ply').replace(to / 'cloud.ply')
+        (model / MEASURED_CLOUD).replace(model / 'cloud.ply')
+    for file in (model / 'found', model / 'raw', model.parent / 'steps', model / 'points.bin', model / 'scene.json'):
+        if file.exists():
+            file.replace(to / file.name)
+
+
+def keep_previous(model: Path):
+    """Before a new analysis: the one there is can be brought back with restore(). One that failed leaves
+    nothing to keep, then the last good one stays."""
+    if not (model / 'scene.json').exists() or not (model / 'points.bin').exists():
+        return
+    shutil.rmtree(model / 'taken', ignore_errors=True)
+    take_away(model, model / 'taken')
+    shutil.rmtree(model / PREVIOUS, ignore_errors=True)
+    (model / 'taken').replace(model / PREVIOUS)
+
+
+def restore(model: Path):
+    """Swap the analysis with the one before it. Doing it again swaps them back."""
+    previous, taken = model / PREVIOUS, model / 'taken'
+    if not (previous / 'scene.json').exists():
+        raise ValueError('There is no earlier result of this scan')
+    shutil.rmtree(taken, ignore_errors=True)
+    if (model / 'scene.json').exists() and (model / 'points.bin').exists():
+        take_away(model, taken)
+    clear(model)                                        # what one that failed may have left
+    if (previous / 'cloud.ply').exists():
+        (model / 'cloud.ply').replace(model / MEASURED_CLOUD)
+        (previous / 'cloud.ply').replace(model / 'cloud.ply')
+    for name, to in (('found', model), ('raw', model), ('steps', model.parent), ('points.bin', model),
+                     ('scene.json', model)):            # scene.json last: then all is there
+        if (previous / name).exists():
+            if (to / name).is_dir():
+                shutil.rmtree(to / name)
+            (previous / name).replace(to / name)
+    set_points(model, len(read_cloud(model / 'cloud.ply')[0]))
+    for file in (model / 'cloud.ply', model / 'scene.json'):
+        os.utime(file)                                  # new since the last upload
+    shutil.rmtree(previous)
+    if taken.exists():
+        taken.replace(previous)
+
+
+def previous_info(model: Path) -> Optional[Dict]:
+    """When the analysis before this one was made, and how many objects and changes it has."""
+    try:
+        return json.loads((model / PREVIOUS / 'info.json').read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def forget_previous(model: Path):
+    """After a new build: the analysis before it is of other dots."""
+    shutil.rmtree(model / PREVIOUS, ignore_errors=True)
+
+
 def arrange_model(model: Path, fit: bool = True) -> Dict:
     """Fit the boxes of a finished analysis together; without fit they are again as they were found. Always
     from what is kept in raw/, so it can be repeated. Changes made to the objects stay; those of an object
@@ -897,7 +1058,7 @@ def arrange_model(model: Path, fit: bool = True) -> Dict:
     if fit:
         path = json.loads((model / 'meta.json').read_text())['path']
         p, color = read_cloud(model / 'cloud.ply')
-        scene, segment = arrange(before, p, segment, np.array(path)[:, :3], color)
+        scene, segment = arrange(before, p, segment, np.array(path)[:, :3], color, seen / 65535.0)
     else:
         scene = {**before, 'arranged': False}
         LOG.info('The %d boxes and the walls are as they were found', len(scene['objects']))

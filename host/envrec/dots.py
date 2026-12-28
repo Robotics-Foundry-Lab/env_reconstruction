@@ -399,9 +399,9 @@ def preview(p: np.ndarray, rgb: np.ndarray, voxel: float, path: Path, w: int = 8
 
 
 def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
-          max_speed_deg: float = 45.0, fit: bool = True) -> Dict:
+          max_speed_deg: float = 45.0, fit: bool = True, distances: str = 'camera') -> Dict:
     t0 = time.time()
-    rec = open_recording(bag)
+    rec = open_recording(bag, distances=distances)
     nodes, poses, loops = camera_path(rec)
     if fit:
         poses, rec.depth_error = refine(rec, nodes, poses, parts_of(rec),
@@ -447,7 +447,8 @@ def build(bag: Path, out: Path, voxel: float = 0.02, max_depth: float = 4.0,
     (out / 'trajectory.json').write_text(json.dumps(
         [{'stamp': n['stamp'], 'T_map_depth': np.round(T, 5).tolist()}
          for n, T in zip(nodes, poses)]))
-    (out / 'camera.json').write_text(json.dumps({'depth_error': round(rec.depth_error, 5)}))
+    (out / 'camera.json').write_text(json.dumps({'depth_error': round(rec.depth_error, 5),
+                                                 'distances': rec.distances}))
     save_path(out / 'path.json', nodes, poses, loops, parts_of(rec))
     LOG.info('%d dots, %.0f mm apart, %.1f min', len(p), 1000 * voxel, (time.time() - t0) / 60)
     return {'points': p, 'cameras': [f['T'] for f in photos], 'frame': rec.fixed, 'loops': loops,

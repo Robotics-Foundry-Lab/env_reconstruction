@@ -8,7 +8,8 @@
   2. what can't be is dropped: a window of 10 cm, a chair outside of the walls
   3. pictures, windows, mirrors, doors ... lie flat on their wall, or on the cupboard they hang on;
      a window in a sloping roof stays as it was measured
-  4. furniture stands along its wall and not in it
+  4. furniture gets the sides that the camera never saw, see boxer.py, but not through a wall;
+     it stands along its wall and not in it
   5. what still sticks into each other a little is cut where they meet
 
 Small things may be in or on others (a basket in a shelf), a chair may stand under a table. Works on
@@ -42,7 +43,7 @@ SAME = [{'chair', 'office chair', 'armchair', 'stool'}, {'table', 'desk'}, {'sof
         {'clothes', 'jacket', 'shirt', 'shorts', 'towel', 'apron'}, {'pillow', 'sofa cushion', 'cushion'}]
 # At least so large, m: longer side, height. Smaller ones are something else
 SMALLEST = {'window': (0.3, 0.3), 'door': (0.3, 1.0), 'doorway': (0.4, 1.0), 'radiator': (0.3, 0.2),
-            'person': (0.2, 0.7), 'sofa': (0.8, 0.15), 'bed': (0.8, 0.2), 'table': (0.3, 0.2),
+            'person': (0.2, 0.7), 'sofa': (0.8, 0.15), 'bed': (0.8, 0.2), 'pet bed': (0.3, 0.05), 'table': (0.3, 0.2),
             'wardrobe': (0.4, 0.8), 'curtain': (0.2, 0.5), 'refrigerator': (0.35, 0.5)}
 ON_FRONT = {'picture', 'poster', 'calendar', 'painting', 'mirror', 'wreath'}      # may hang on a cupboard
 CLOSED = STORAGE - {'shelf', 'bookshelf'}
@@ -53,7 +54,9 @@ GLASS = {'tv': -0.04, 'monitor': -0.04, 'mirror': -0.04, 'window': 0.15}
 CLOSED_PANE = 0.6   # so much of a pane must have dots: else it is an opening, and what is behind it is real
 TWICE = 0.35        # the same thing if so much of the smaller box is in the other
 OUTDOORS = 0.45     # m, further outside of the walls: seen through a window or in a mirror
+MUCH = 0.5          # m, what Boxer makes so much larger shows that the room goes on there
 TO_WALL = 0.40      # m, what belongs on a wall is moved at most so far
+LOOKS = 3_000_000   # dots are enough to know where the camera looked through
 BEHIND = 0.30       # m, furniture this close to its wall stands at it
 
 
@@ -299,9 +302,15 @@ def join(boxes: List[Box], p: np.ndarray, yaw: float, floor_z: float, log: List[
                     continue
                 log.append(f'{b.o["name"]} is {"a part of" if part else "the same as"} {a.o["name"]}')
                 best = a if part or a.sure >= b.sure else b
+                known = [x for x in (a, b) if x.o.get('glass')]
+                if len(known) == 1 and not part:        # the other one is only about there
+                    best = known[0]
+                    a.set({'center': best.center, 'size': best.size, 'yaw': best.yaw})
                 dots = np.concatenate([a.dots, b.dots])
                 both = upright_box(p[dots], yaw, floor_z) if len(dots) else None
-                if a.label not in FLAT and both and not part and share < 0.8 \
+                if len(known) == 1 and not part:
+                    pass
+                elif a.label not in FLAT and both and not part and share < 0.8 \
                         and np.prod(both['size']) < 1.3 * (a.volume + (1 - share) * b.volume):
                     a.set(both)                 # two pieces that make up a whole
                 elif a.label in FLAT and share < 0.8:
@@ -397,8 +406,8 @@ def hang(b: Box, walls: List[Dict], eyes: np.ndarray, p: np.ndarray):
     """3. Flat on the wall, on the side that the robot saw."""
     thick = FLAT[b.label]
     found = wall_of(b, walls, TO_WALL)
-    # an open door stands away from its wall, and is as it was measured
-    if found and b.label == 'door' and b.reach(found[0]['normal']) > 0.8 * b.reach(found[0]['along']):
+    # an open door stands away from its wall, and is as it was measured. A passage may be square to it
+    if found and b.label in ('door', 'doorway') and b.reach(found[0]['normal']) > 0.8 * b.reach(found[0]['along']):
         found = None
     # a pane that was seen across this wall is not on it
     if found and b.label in ('window', 'mirror') and max(b.size[:2]) > 3 * min(b.size[:2]) \
@@ -439,6 +448,45 @@ def on_front(b: Box, boxes: List[Box], eyes: np.ndarray) -> bool:
     at[k] = np.sign(look[k]) * (c.size[k] / 2 + thick / 2)
     b.center[:2] = c.center[:2] + at @ c.axes
     b.yaw, b.size[:2] = c.yaw + (np.pi / 2 if k == 0 else 0.0), (wide, thick)
+    return True
+
+
+def ground(box: Dict) -> np.ndarray:
+    """Points all over the floor below a box, 4 cm apart."""
+    a, b = [np.linspace(-0.5, 0.5, max(2, int(n / 0.04))) * n for n in box['size'][:2]]
+    c, s = np.cos(box['yaw']), np.sin(box['yaw'])
+    return np.stack(np.meshgrid(a, b), -1).reshape(-1, 2) @ np.array([[c, s], [-s, c]]) + box['center'][:2]
+
+
+def complete(b: Box, walls: List[Dict]) -> bool:
+    """Its hidden sides, as Boxer guessed them (see boxer.py), but not through a wall."""
+    whole = b.o.get('whole')
+    if not whole:
+        return False
+    guess = Box({**b.o, **whole}, b.dots)
+    turned = abs(np.sin(2 * (guess.yaw - b.yaw))) > 0.1
+    if turned or np.any(np.abs(guess.center - b.center) > guess.size.max()):
+        return False
+    swap = int(abs(guess.axes[0] @ b.axes[0]) < 0.7)
+    mid, half = b.axes @ (guess.center[:2] - b.center[:2]), guess.size[[swap, 1 - swap]] / 2
+    own, more = b.size[:2] / 2, np.zeros((2, 2))
+    for k in (0, 1):
+        for n, sign in enumerate((-1, 1)):
+            far = max(0.0, sign * mid[k] + half[k] - own[k])
+            for w in walls:                     # one that this side would go through
+                way = sign * b.axes[k]
+                toward = abs(way @ w['normal'])
+                t = (b.center[:2] - w['a']) @ w['along']
+                if toward < 0.8 or not -0.1 < t < w['long'] + 0.1:
+                    continue
+                gap = -((b.center[:2] - w['a']) @ w['normal']) / (way @ w['normal'])
+                if gap > 0:                     # it is on this side of the middle
+                    far = min(far, max(0.0, gap - own[k]))
+            more[k, n] = far
+    if more.max() < 0.03:
+        return False
+    b.center[:2] += (more[:, 1] - more[:, 0]) / 2 @ b.axes
+    b.size[:2] += more.sum(1)
     return True
 
 
@@ -505,9 +553,11 @@ def cut(boxes: List[Box]):
 
 
 def arrange(scene: Dict, p: np.ndarray, segment: np.ndarray, eyes: np.ndarray,
-            color: np.ndarray) -> Tuple[Dict, np.ndarray]:
+            color: np.ndarray, seen: Optional[np.ndarray] = None) -> Tuple[Dict, np.ndarray]:
     """scene: as in scene.json. p, segment: the dots, and which object they are of. eyes [n, 2 or 3]:
-    where the camera was. color [n, 3]: of the dots, 0..255. Returns both, changed. The objects that are left keep their segment."""
+    where the camera was. color [n, 3]: of the dots, 0..255.
+    seen: when each dot was seen first, 0..1 of the way along eyes. Returns both, changed. The objects that are
+    left keep their segment."""
     floor_z, yaw = scene['floor']['z'], scene['yaw']
     order = np.argsort(segment, kind='stable')
     at = np.searchsorted(segment[order], [[o['segment'], o['segment'] + 1] for o in scene['objects']] or [[0, 0]])
@@ -527,9 +577,21 @@ def arrange(scene: Dict, p: np.ndarray, segment: np.ndarray, eyes: np.ndarray,
     standing = [o for o in scene['objects'] if o['segment'] not in hung and np.prod(o['size']) > 0.04
                 and o['center'][2] - o['size'][2] / 2 < floor_z + 0.35]
     room = np.isin(real, [1, 3]) | (real >= 10) & ~np.isin(real, hung)
-    scene = {**scene, 'walls': close_walls(scene['walls'], yaw, np.concatenate([p[room, :2], eyes[:, :2]]),
+    # where the hidden part of a thing is, there is room too
+    large = [o for o in standing if o.get('whole') and np.any(np.array(o['whole']['size'][:2]) - o['size'][:2] > MUCH)]
+    hidden = [ground(o['whole']) for o in large]
+    standing = [{**o, **o['whole']} if o in large else o for o in standing]     # and no inner wall goes through it
+    known = np.concatenate([p[room, :2], eyes[:, :2], *hidden])
+    looks = None
+    if seen is not None and eyes.shape[1] == 3 and len(eyes) > 1:
+        some = np.random.default_rng(0).permutation(len(p))[:LOOKS]
+        k = seen[some] * (len(eyes) - 1)
+        looks = p[some], np.stack([np.interp(k, np.arange(len(eyes)), eyes[:, c]) for c in range(3)], 1)
+    scene = {**scene, 'walls': close_walls(scene['walls'], yaw, known,
                                            p[(real == 2) | np.isin(real, hung), :2], floor_z, ceiling,
-                                           eyes[:, :2], standing)}
+                                           eyes[:, :2], standing,
+                                           [o for o in scene['objects'] if o.get('glass') == 'upright'], hidden,
+                                           p[real == 1, :2], looks)}
     walls = lines(scene['walls'])
     boxes = join(boxes, p, yaw, floor_z, log)
     log += [f'{b.o["name"]} is too small for that' for b in boxes if not possible(b)]
@@ -539,10 +601,18 @@ def arrange(scene: Dict, p: np.ndarray, segment: np.ndarray, eyes: np.ndarray,
     log += [f'{b.o["name"]} is outside of the rooms' for b in away]
     boxes = [b for b in boxes if b not in away]
     for b in boxes:
+        was = b.size.copy()
+        if complete(b, walls):
+            log.append(f'{b.o["name"]} has hidden sides: {was[0]:.2f} x {was[1]:.2f} m -> '
+                       f'{b.size[0]:.2f} x {b.size[1]:.2f} m')
+    for b in boxes:
         if b.label in ALONG_WALL:
             stand(b, walls)
     for b in boxes:
-        if b.label == 'window' and in_roof(b, p):
+        if b.o.get('glass') == 'upright':       # measured at its frame: the wall came to it
+            near = wall_of(b, walls, 0.15)
+            b.wall = near and near[0]
+        elif b.label == 'window' and (b.o.get('glass') or in_roof(b, p)):
             log.append(f'{b.o["name"]} is in a sloping roof and stays as it was measured')
         elif b.label in FLAT:
             near = eyes[np.linalg.norm(eyes[:, :2] - b.center[:2], axis=1) < 4, :2]

@@ -1293,7 +1293,8 @@ a.btn { text-decoration: none; }
 .scans-measure-label[hidden], .scans-legend[hidden] { display: none; }
 /* scene analysis: identified objects, parts of the room, floor plan */
 .scans-view:not([data-scene="true"]) .scans-scene-only { display: none; }
-.scans-view:not([data-show="dots"])[data-show] .scans-dots-only { display: none; }
+.scans-view[data-dots="false"] .scans-dots-only { display: none; }
+.scans-view:not([data-show="boxes"]) .scans-boxes-only { display: none; }
 .scans-real { position: absolute; inset: 0; background: #0d1014; pointer-events: none; } /* dragging still leaves the path */
 .scans-real[hidden] { display: none; }
 .scans-real img { width: 100%; height: 100%; object-fit: contain; display: block; }
@@ -1303,6 +1304,7 @@ a.btn { text-decoration: none; }
   background: rgba(13, 16, 20, .78); color: #fff; font-size: 12px; font-weight: 600; border-left: 3px solid var(--object); }
 .scans-object-label[data-active="true"] { font-size: 13px; padding: 4px 10px; background: rgba(13, 16, 20, .92); }
 .scans-object-label[hidden] { display: none; }
+.scans-canvas[data-label="true"] canvas { cursor: pointer; }
 .scans-canvas[data-handle="over"] canvas { cursor: grab; }
 .scans-canvas[data-handle="drag"] canvas { cursor: grabbing; }
 .scans-found { display: flex; flex-direction: column; gap: 8px; }

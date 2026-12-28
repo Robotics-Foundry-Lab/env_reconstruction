@@ -13,6 +13,8 @@ from typing import List, Tuple
 import cv2
 import numpy as np
 
+from .models import local
+
 LOG = logging.getLogger('envrec.names')
 MODEL = 'Qwen/Qwen3-VL-4B-Instruct'
 QUESTION = (
@@ -97,9 +99,10 @@ class Namer:
         from transformers import AutoModelForImageTextToText, AutoProcessor, BitsAndBytesConfig
         self.torch = torch
         LOG.info('Loading %s', MODEL)
-        self.read = AutoProcessor.from_pretrained(MODEL)
+        folder = local(MODEL)
+        self.read = AutoProcessor.from_pretrained(folder)
         self.model = AutoModelForImageTextToText.from_pretrained(
-            MODEL, dtype=torch.bfloat16, device_map={'': 0},
+            folder, dtype=torch.bfloat16, device_map={'': 0},
             quantization_config=BitsAndBytesConfig(
                 load_in_4bit=True, bnb_4bit_quant_type='nf4', bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=torch.bfloat16,

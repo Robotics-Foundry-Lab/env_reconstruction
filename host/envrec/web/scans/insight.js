@@ -101,6 +101,16 @@ export class ObjectBoxes {
     }
   }
 
+  // The object whose label is under a mouse event, or null. The labels let the mouse through, so that
+  // dragging and zooming also work on them.
+  labelAt(e) {
+    return this.items.find(({ label }) => {
+      if (label.hidden) return false;
+      const r = label.getBoundingClientRect();
+      return r.width > 0 && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    })?.object ?? null;
+  }
+
   // per frame. shown: draw boxes at all; outlines: false for only their names; kept: sure enough to be shown; until: 0..1 while the model builds up, or null
   place(camera, width, height, { shown, kept, appeared, inside, outlines = true }) {
     const taken = [];

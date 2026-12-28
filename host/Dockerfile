@@ -33,6 +33,16 @@ RUN pip install --no-cache-dir "transformers==5.9.0" "bitsandbytes==0.51.0" "acc
  && python -c "import torchvision, bitsandbytes; from transformers import Sam3Model, Sam3Processor, \
 Qwen3VLForConditionalGeneration"
 
+# FoundationStereo (stereo.py): runs from its ONNX file. 1.23 works with the CUDA 12 of torch 2.9
+RUN pip install --no-cache-dir "onnxruntime-gpu==1.23.2" "numpy==1.26.4" \
+ && python -c "import onnxruntime as o; o.preload_dlls(); assert 'CUDAExecutionProvider' in o.get_available_providers()"
+
+# Boxer (boxer.py): only the network itself, it needs nothing else. BOXER License, see /opt/boxer/LICENSE
+RUN mkdir /opt/boxer && curl -fsSL \
+      https://codeload.github.com/facebookresearch/boxer/tar.gz/3fd6a70594a923dbf72d6b7585a0c05ac34b7019 \
+      | tar xz -C /opt/boxer --strip-components=1 --wildcards '*/boxernet' '*/utils' '*/LICENSE*' '*/NOTICE' \
+ && cd /opt/boxer && python -c "from boxernet.boxernet import BoxerNet"
+
 WORKDIR /work
 COPY envrec /app/envrec
 # GLOG: only errors of NVBLOX, not its hundreds of status lines

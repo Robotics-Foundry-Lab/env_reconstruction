@@ -30,7 +30,7 @@ const GRAB_PX = { mouse: 12, touch: 24 }; // a press this close to a corner grab
 const EDGE_PX = { mouse: 8, touch: 18 };  // and this close to an edge of a closed polygon, the edge
 const FLAT_WARN = 0.05;     // area: corners further off their common plane than this (m) are noted
 const DEFAULTS = {
-  boxes: true, sure: 0, list: true, mode: 'orbit', cut: null, below: null, path: true, real: false, dock: true, color: 'photo', show: 'dots', size: 1.5, shading: 1, detail: 1, speed: 0.5,
+  boxes: true, sure: 0, list: true, mode: 'orbit', cut: null, below: null, path: true, real: false, dock: true, color: 'photo', show: 'dots', boxDots: true, size: 1.5, shading: 1, detail: 1, speed: 0.5,
 };
 
 function loadSettings() {
@@ -289,6 +289,7 @@ export class ScansView {
       play: $('.scans-play'), build: $('.scans-build'), real: $('.scans-real'), realToggle: $('.scans-real-toggle'), cutBox: $('.scans-cutbox'), plan: $('.scans-plan-open'),
       planDialog: $('.scans-plan'), planSave: $('.scans-plan-save'), planView: $('.scans-plan-view'), planObjects: $('.scans-plan-objects'),
       showBoxes: $('.scans-show-boxes'),
+      boxDots: $('.scans-box-dots'),
       sure: $('.scans-sure'), sureValue: $('.scans-sure-value'), photos: $('.scans-photos'), photoDialog: $('.scans-photo'),
       photoView: $('.scans-photo-view'), photoText: $('.scans-photo-text'), photoOutline: $('.scans-photo-outline'),
       photoBack: $('.scans-photo-back'), photoNext: $('.scans-photo-next'),
@@ -440,6 +441,12 @@ export class ScansView {
       this.settings.boxes = this.el.showBoxes.checked;
       this.saveSettings();
     });
+    this.el.boxDots.checked = this.settings.boxDots;
+    this.el.boxDots.addEventListener('change', () => {
+      this.settings.boxDots = this.el.boxDots.checked;
+      this.saveSettings();
+      this.applyLook();
+    });
     this.el.objectsBox.open = this.settings.list;
     this.el.objectsBox.addEventListener('toggle', () => {
       this.settings.list = this.el.objectsBox.open;
@@ -491,11 +498,20 @@ export class ScansView {
       down = null;
       if (moved >= CLICK_PX[pointer(e)] || this.longPressed) return;
       if (this.measure) this.addMeasurePoint(this.pickAt(e), e);
-      else if (this.model?.scene) this.selectObject(this.objectAt(e));
+      else if (this.model?.scene) this.selectObject(this.boxes.labelAt(e)?.segment ?? this.objectAt(e));
+    });
+    dom.addEventListener('pointermove', (e) => {
+      // the cursor shows that a label can be clicked
+      this.el.canvas.dataset.label = String(!e.buttons && !this.measure && !!this.boxes.labelAt(e));
     });
     dom.addEventListener('dblclick', (e) => {
       if (this.measure) {
         if (this.measure.kind === 'area') this.closePolygon();
+        return;
+      }
+      const labelled = this.boxes.labelAt(e);
+      if (labelled) {
+        this.lookAtObject(labelled);
         return;
       }
       const p = this.pickAt(e);
@@ -1197,7 +1213,7 @@ export class ScansView {
   // The object under a mouse event, or null
   objectAt(e) {
     const { cloud } = this.model;
-    if (this.show !== 'dots') return this.modelAt(e)?.object?.segment ?? null;
+    if (!this.dotsShown) return this.modelAt(e)?.object?.segment ?? null;
     const rect = this.renderer.domElement.getBoundingClientRect();
     const i = cloud.pickIndex(this.camera, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
     const object = i >= 0 && this.model.scene.objects.find((o) => o.segment === cloud.segments[i]);
@@ -1364,8 +1380,10 @@ export class ScansView {
     this.models.setClip(belowOff ? -1e9 : below, off ? 1e9 : value);
   }
 
-  // What is drawn: 'dots', only the 'boxes', or 'models' in their place
+  // What is drawn: 'dots', the 'boxes' (with or without the dots), or 'models' in place of the dots
   get show() { return this.model?.scene && ['boxes', 'models'].includes(this.settings.show) ? this.settings.show : 'dots'; }
+
+  get dotsShown() { return this.show === 'dots' || this.show === 'boxes' && this.settings.boxDots; }
 
   // Colour, dot size, shading and the share of points drawn
   applyLook() {
@@ -1376,6 +1394,7 @@ export class ScansView {
     for (const btn of this.el.colors) btn.setAttribute('aria-pressed', String(btn.dataset.color === s.color));
     for (const btn of this.el.shows) btn.setAttribute('aria-pressed', String(btn.dataset.show === this.show));
     this.root.dataset.show = this.show;
+    this.root.dataset.dots = this.dotsShown;
     const voxel = this.model?.meta?.voxel || 0.02;
     this.el.sizeValue.textContent = formatMetres(voxel * s.size);
     this.el.shadingValue.textContent = s.shading ? `${s.shading.toFixed(1)}×` : 'Off';
@@ -1386,7 +1405,7 @@ export class ScansView {
       cloud.size = voxel * s.size;
       cloud.mode = s.color === 'parts' && !this.model.scene ? 'photo' : s.color;
       cloud.setShown(s.detail);
-      const dots = this.show === 'dots';
+      const dots = this.dotsShown;
       cloud.object.visible = dots;
       this.models.group.visible = !dots;
       this.grid.visible = !dots && !this.models.hasFloor;
@@ -1394,7 +1413,7 @@ export class ScansView {
       if (!PHONE.matches) this.el.detailValue.textContent += ` · ${(cloud.shown / 1e6).toFixed(2)} M`;
     }
     // colour scale for "Height" and "Distance"
-    const legend = cloud && this.show === 'dots' && (s.color === 'distance' || s.color === 'height' && this.ramp);
+    const legend = cloud && this.dotsShown && (s.color === 'distance' || s.color === 'height' && this.ramp);
     this.el.legend.hidden = !legend;
     this.el.legend.dataset.ramp = s.color;
     this.el.legend.setAttribute('aria-label', s.color === 'distance' ? 'Distance colours' : 'Height colours');
@@ -1426,7 +1445,7 @@ export class ScansView {
     const cloud = this.model?.cloud;
     if (!cloud) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
-    if (this.show !== 'dots') return this.modelAt(e)?.point || null;
+    if (!this.dotsShown) return this.modelAt(e)?.point || null;
     return cloud.pick(this.camera, e.clientX - rect.left, e.clientY - rect.top, rect.width, rect.height);
   }
 
@@ -1987,7 +2006,7 @@ export class ScansView {
 
   render() {
     const r = this.renderer;
-    const cloud = this.show === 'dots' && this.model?.cloud;
+    const cloud = this.dotsShown && this.model?.cloud;
     this.placeObjects();
     if (cloud) {
       const size = r.getDrawingBufferSize(new THREE.Vector2());

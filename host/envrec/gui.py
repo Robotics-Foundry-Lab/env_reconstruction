@@ -23,8 +23,11 @@ import threading
 from typing import Dict, List, Optional
 from urllib.parse import parse_qs, unquote, urlsplit
 
+import yaml
+
 from . import scene
 from .__main__ import MODEL, model_name
+from .bagdata import INFRARED, INFRARED_INFO
 from .robot import Robot
 
 LOG = logging.getLogger('envrec.gui')
@@ -196,15 +199,26 @@ class Gui:
             original = model / 'scene.json'
         return {'id': folder.name, 'started': info.get('started'), 'done': done, 'uploaded': uploaded,
                 'edits': edits if done['objects'] else None,
+                'previous': scene.previous_info(model),
                 'size': sum(f.stat().st_size for f in bag.iterdir()) if bag.is_dir() else 0,
-                'merged': merged,
+                'merged': merged, 'infrared': self.has_infrared(bag),
                 'name': meta.get('name') or model_name(folder.name, folder),
                 'meta': {k: meta.get(k) for k in ('points', 'voxel', 'max_depth', 'images',
-                                                  'depth_images', 'poses', 'build_minutes')},
+                                                  'depth_images', 'poses', 'build_minutes', 'distances')},
                 'edited': original.parent != model,     # found/ has what the analysis found
                 # changes when there is something new to load
                 'version': {k: f.stat().st_mtime if f.exists() else 0 for k, f in (
                     ('match', folder / 'match.ply'), ('path', model / 'path.json'), ('cloud', model / 'cloud.ply'), ('objects', original))}}
+
+    @staticmethod
+    def has_infrared(bag: Path) -> bool:
+        """Does the recording have the infrared pictures for better edges, see stereo.py?"""
+        try:
+            info = yaml.safe_load((bag / 'metadata.yaml').read_text())['rosbag2_bagfile_information']
+            full = {t['topic_metadata']['name'] for t in info['topics_with_message_count'] if t['message_count']}
+            return any(full.issuperset(pair + INFRARED_INFO) for pair in INFRARED)
+        except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+            return False
 
     @staticmethod
     def merged(folder: Path) -> Optional[Dict]:
@@ -295,7 +309,9 @@ class Gui:
                 commands[step] = ['build', this, f'--bag={self.work / rec / "bag"}', '--no-scene',
                                   '--no-upload', *named,
                                   f'--voxel={number(options.get("voxel", 0.02), 0.01, 0.1, "Dot spacing")}',
-                                  f'--max-depth={number(options.get("max_depth", 4), 1, 10, "Depth")}']
+                                  f'--max-depth={number(options.get("max_depth", 4), 1, 10, "Depth")}',
+                                  *(['--distances=infrared'] if options.get('infrared') is True
+                                    and self.has_infrared(self.work / rec / 'bag') else [])]
             else:
                 words = ','.join(w.strip() for w in str(options.get('objects') or '').split(',') if w.strip())
                 commands[step] = ['analyse', this, *([f'--objects={words}'] if words else []),
@@ -315,6 +331,17 @@ class Gui:
             raise Refused(404, 'This scan has no objects yet')
         with self.editing:
             scene.arrange_model(model, on)
+
+    def restore(self, rec: str):
+        """Bring back the objects from before the last search; again to undo that."""
+        model = self.work / matching(RECORDING, rec, 'recording') / MODEL
+        with self.editing:
+            if self.jobs.busy(rec):
+                raise Refused(409, 'Wait until the running step has finished')
+            try:
+                scene.restore(model)
+            except ValueError as err:
+                raise Refused(404, str(err))
 
     def edit(self, rec: str, edits: Dict):
         model = self.work / matching(RECORDING, rec, 'recording') / MODEL
@@ -449,6 +476,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.gui.edit(parts[2], body)
             elif len(parts) == 3 and parts[:2] == ['api', 'arrange']:
                 self.gui.arrange(parts[2], body.get('on'))
+            elif len(parts) == 3 and parts[:2] == ['api', 'restore']:
+                self.gui.restore(parts[2])
             else:
                 raise Refused(404, 'Not found')
             return self.answer(b'{"ok": true}')

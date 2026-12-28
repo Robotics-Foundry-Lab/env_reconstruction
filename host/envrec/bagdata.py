@@ -3,6 +3,7 @@
 The bag is read once per kind of data, so a long recording doesn't have to fit into memory.
 """
 
+import json
 import logging
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -12,6 +13,7 @@ import numpy as np
 from rosbags.highlevel import AnyReader
 from rosbags.typesys import get_typestore, Stores
 
+from . import stereo
 from .geometry import rotation_angle, TfBuffer, visited
 
 LOG = logging.getLogger('envrec.bag')
@@ -20,6 +22,10 @@ COLOR_TOPIC = '/camera0/color/image_raw/compressed'
 COLOR_INFO = '/camera0/color/camera_info'
 DEPTH_TOPICS = ('/env_reconstruction/depth', '/camera0/realsense_splitter_node/output/depth')
 DEPTH_INFO = '/camera0/depth/camera_info'
+# the two infrared pictures of the camera, left and right, taken without its dot pattern
+INFRARED = (('/env_reconstruction/infra1', '/env_reconstruction/infra2'),
+            ('/camera0/realsense_splitter_node/output/infra_1', '/camera0/realsense_splitter_node/output/infra_2'))
+INFRARED_INFO = ('/camera0/infra1/camera_info', '/camera0/infra2/camera_info')
 PHOTOS_PER_SQUARE = 40    # for each 2 m x 2 m that the camera was in
 MIN_GAP = 0.115  # s between the depth images that are used: at most every 4th of the camera's 30 Hz
 
@@ -54,10 +60,25 @@ def open_recording(bag: Path, **options):
     return Recording(bag, **options)
 
 
+def distances_of(model: Path) -> str:
+    """Which distances this model was built with, see Recording."""
+    try:
+        return json.loads((model / 'camera.json').read_text()).get('distances', 'camera')
+    except (OSError, ValueError):
+        return 'camera'
+
+
 class Recording:
     def __init__(self, bag: Path, min_move: float = 0.12, min_turn_deg: float = 6.0,
-                 max_photos: Optional[int] = None, window: float = 0.5):
+                 max_photos: Optional[int] = None, window: float = 0.5,
+                 distances: str = 'camera'):
+        """distances: 'camera' (measured by the camera itself) or 'infrared' (worked out here from its two
+        infrared pictures, see stereo.py)."""
         self.bag = bag
+        self.distances = distances
+        self.baseline = 0.0         # m between the two infrared cameras
+        self.infrared = None
+        self.kept = stereo.Kept(bag.parent / 'infrared')
         self.min_move = min_move
         self.min_turn = np.radians(min_turn_deg)
         self.max_photos = max_photos
@@ -77,7 +98,14 @@ class Recording:
         with open_bag(self.bag) as reader:
             topics = {c.topic for c in reader.connections}
             self.depth_topic = next((t for t in DEPTH_TOPICS if t in topics), None)
+            self.infrared = next((pair for pair in INFRARED if topics.issuperset(pair + INFRARED_INFO)), None)
             wanted = {'/tf', '/tf_static', COLOR_TOPIC, COLOR_INFO, DEPTH_INFO, self.depth_topic}
+            if self.distances != 'infrared':
+                self.infrared = None            # not needed: don't read them
+            elif self.infrared:
+                wanted |= {*self.infrared, *INFRARED_INFO}
+            left, right, infos = [], set(), {}
+            infrared_frame = None
             conns = [c for c in reader.connections if c.topic in wanted]
             if not any(c.topic == COLOR_TOPIC for c in conns):
                 raise RuntimeError(f'The recording has no {COLOR_TOPIC}')
@@ -93,12 +121,24 @@ class Recording:
                     msg = reader.deserialize(raw, conn.msgtype)
                     self.depth_stamps.append(stamp_of(msg))
                     self.depth_frame = self.depth_frame or msg.header.frame_id
+                elif self.infrared and conn.topic == self.infrared[0]:
+                    msg = reader.deserialize(raw, conn.msgtype)
+                    left.append(stamp_of(msg))
+                    infrared_frame = infrared_frame or msg.header.frame_id
+                elif self.infrared and conn.topic == self.infrared[1]:
+                    right.add(stamp_of(reader.deserialize(raw, conn.msgtype)))
+                elif conn.topic in INFRARED_INFO:
+                    if conn.topic not in infos:
+                        infos[conn.topic] = reader.deserialize(raw, conn.msgtype)
                 elif conn.topic == COLOR_INFO and self.color_info is None:
                     self.color_info = reader.deserialize(raw, conn.msgtype)
                 elif conn.topic == DEPTH_INFO and self.depth_info is None:
                     self.depth_info = reader.deserialize(raw, conn.msgtype)
         if self.color_info is None:
             raise RuntimeError(f'The recording has no {COLOR_INFO}')
+        pairs = [t for t in left if t in right]
+        if self.distances == 'infrared':
+            self.use_infrared(pairs, infos, infrared_frame)
         if self.depth_info is None or not self.depth_stamps:
             raise RuntimeError('The recording has no depth images')
         frames = self.tf.frames()
@@ -106,9 +146,23 @@ class Recording:
         if self.fixed is None:
             raise RuntimeError(f'Neither map nor odom in TF (frames: {frames})')
         LOG.info('%d color images, %d depth images (%s), fixed frame %s, %d TF frames',
-                 len(self.color_stamps), len(self.depth_stamps), self.depth_topic,
+                 len(self.color_stamps), len(self.depth_stamps),
+                 'from infrared pictures' if self.distances == 'infrared' else self.depth_topic,
                  self.fixed, len(frames))
         self.undistortion()
+
+    def use_infrared(self, pairs: List[float], infos: Dict, frame: Optional[str]):
+        """The pairs of infrared pictures instead of the depth images."""
+        if len(pairs) < 10 or len(infos) < 2 or frame not in self.tf.frames():
+            raise SystemExit('This recording has no infrared pictures: use the distances of the camera')
+        if not stereo.possible():
+            raise SystemExit('The Docker image is too old for distances from the infrared pictures: '
+                             'run ./envrec.sh setup')
+        one, two = [infos[t] for t in INFRARED_INFO]
+        self.baseline = -two.p[3] / two.p[0]
+        if self.baseline < 0.01:
+            raise SystemExit('The recording does not say how far apart the two infrared cameras are')
+        self.depth_info, self.depth_stamps, self.depth_frame = one, pairs, frame
 
     def camera_pose(self, frame: str, stamp: float) -> Optional[np.ndarray]:
         return self.tf.lookup(self.fixed, frame, stamp)
@@ -148,6 +202,13 @@ class Recording:
     def depth_images(self, stamps) -> Iterator[Tuple[float, np.ndarray]]:
         """(time, metres [H,W]) of the wanted depth images."""
         wanted = set(stamps)
+        if self.distances == 'infrared':
+            if self.kept.missing(wanted):       # all at once: the network needs a while to start
+                todo = self.kept.missing(wanted | {n['stamp'] for n in self.nodes()})
+                self.kept.work_out(self.infrared_pairs(todo), len(todo), self.depth_info.k[0], self.baseline)
+            for stamp in sorted(wanted):
+                yield stamp, nearer(self.kept.read(stamp), self.depth_error)
+            return
         with open_bag(self.bag) as reader:
             conns = [c for c in reader.connections if c.topic == self.depth_topic]
             for conn, _t, raw in reader.messages(connections=conns):
@@ -156,6 +217,22 @@ class Recording:
                     depth = self.decode_depth(msg)
                     if depth is not None:
                         yield stamp_of(msg), nearer(depth, self.depth_error)
+
+    def infrared_pairs(self, stamps) -> Iterator[Tuple[float, np.ndarray, np.ndarray]]:
+        """(time, left, right) of these pictures, grey. The two of a pair may lie apart in the bag."""
+        waiting: Dict[float, Dict[str, np.ndarray]] = {}
+        with open_bag(self.bag) as reader:
+            conns = [c for c in reader.connections if c.topic in self.infrared]
+            for conn, _t, raw in reader.messages(connections=conns):
+                msg = reader.deserialize(raw, conn.msgtype)
+                stamp = stamp_of(msg)
+                if stamp not in stamps:
+                    continue
+                pair = waiting.setdefault(stamp, {})
+                pair[conn.topic] = np.array(msg.data, np.uint8).reshape(msg.height, -1)[:, :msg.width]
+                if len(pair) == 2:
+                    del waiting[stamp]
+                    yield stamp, pair[self.infrared[0]], pair[self.infrared[1]]
 
     @staticmethod
     def decode_depth(msg) -> Optional[np.ndarray]:
