@@ -22,6 +22,14 @@ services:
       DEPTH_RATE: ${DEPTH_RATE:-7.5} # depth images per second in the recording
       INFRARED_RATE: ${INFRARED_RATE:-7.5} # infrared picture pairs per second, 0: none
       RMW_IMPLEMENTATION: "rmw_cyclonedds_cpp"
+      # ROS on both networks of the robot: RoboNet (Wi-Fi) and robomobile-5G (cable). CycloneDDS takes
+      # only one by itself. docker0 is there without any network, so that the nodes still start
+      CYCLONEDDS_URI: >-
+        <CycloneDDS><Domain><General><Interfaces>
+        <NetworkInterface name="wlP1p1s0" priority="10" presence_required="false"/>
+        <NetworkInterface name="enP8p1s0" priority="0" presence_required="false"/>
+        <NetworkInterface name="docker0" priority="-10" presence_required="false"/>
+        </Interfaces></General></Domain></CycloneDDS>
     volumes:
       - ../:/workspace:cached
     command: bash /workspace/entrypoint.sh
