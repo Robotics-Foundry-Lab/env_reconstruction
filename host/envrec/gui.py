@@ -32,13 +32,13 @@ from .robot import Robot
 
 LOG = logging.getLogger('envrec.gui')
 WEB = Path(__file__).with_name('web')
-STEPS = ('download', 'match', 'path', 'cloud', 'objects', 'upload')
+STEPS = ('download', 'match', 'preview', 'path', 'cloud', 'objects', 'upload')
 RECORDING = re.compile(r'[0-9A-Za-z][0-9A-Za-z_.-]{0,80}')
 ADDRESS = re.compile(r'[0-9A-Za-z][0-9A-Za-z.-]*(:[0-9]{1,5})?')
 NAME = re.compile(r'[0-9A-Za-z][0-9A-Za-z _.()-]{0,59}')      # what the robot accepts
 MODEL_FILE = re.compile(r'(cloud\.ply|meta\.json|path\.json|scene\.json|points\.bin|preview\.jpg'
                         r'|photo_[0-9]{4}\.jpg|found/(scene\.json|points\.bin))')
-STEP_FILE = re.compile(r'steps/(steps\.jsonl|photo_[0-9]{4}\.jpg)|match\.ply|match_[0-9]{1,4}\.jpg')
+STEP_FILE = re.compile(r'steps/(steps\.jsonl|photo_[0-9]{4}\.jpg)|(match|preview)\.ply|match_[0-9]{1,4}\.jpg')
 TYPES = {'.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css',
          '.json': 'application/json', '.jpg': 'image/jpeg', '.woff2': 'font/woff2'}
 
@@ -177,6 +177,7 @@ class Gui:
             except (OSError, ValueError):
                 pass
         done = {'download': (folder / 'bag' / 'metadata.yaml').exists(),
+                'preview': (folder / 'preview.ply').exists(),
                 'path': (model / 'path.json').exists(),
                 'cloud': (model / 'cloud.ply').exists() and bool(meta),
                 'objects': (model / 'scene.json').exists() and (model / 'points.bin').exists()}
@@ -208,7 +209,8 @@ class Gui:
                 'edited': original.parent != model,     # found/ has what the analysis found
                 # changes when there is something new to load
                 'version': {k: f.stat().st_mtime if f.exists() else 0 for k, f in (
-                    ('match', folder / 'match.ply'), ('path', model / 'path.json'), ('cloud', model / 'cloud.ply'), ('objects', original))}}
+                    ('match', folder / 'match.ply'), ('preview', folder / 'preview.ply'),
+                    ('path', model / 'path.json'), ('cloud', model / 'cloud.ply'), ('objects', original))}}
 
     @staticmethod
     def has_infrared(bag: Path) -> bool:
@@ -305,6 +307,9 @@ class Gui:
                 commands[step] = ['merge', this, f'--recordings={",".join(merged["sources"])}']
             elif step == 'path':
                 commands[step] = ['path', this]
+            elif step == 'preview':
+                commands[step] = ['preview', this,
+                                  f'--max-depth={number(options.get("max_depth", 4), 1, 10, "Depth")}']
             elif step == 'cloud':
                 commands[step] = ['build', this, f'--bag={self.work / rec / "bag"}', '--no-scene',
                                   '--no-upload', *named,

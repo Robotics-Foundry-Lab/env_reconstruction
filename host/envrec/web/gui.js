@@ -23,6 +23,7 @@ const ICONS = {
 // job: what the server runs for the step. needs: the step before it
 const STEPS = [
   { id: 'download', job: 'download', title: 'Recording', run: 'Download' },
+  { id: 'preview', job: 'preview', needs: 'download', title: 'Quick preview', run: 'Make a preview' },
   { id: 'path', job: 'path', needs: 'download', title: 'Camera path', run: 'Compute the path' },
   { id: 'cloud', job: 'cloud', needs: 'download', title: 'Point cloud', run: 'Build the point cloud' },
   { id: 'objects', job: 'objects', needs: 'cloud', title: 'Find objects', run: 'Find the objects' },
@@ -40,12 +41,15 @@ const titleOf = (job) => [...STEPS, MERGED[0]].find((s) => s.job === job)?.title
 const LOOKS = {
   download: { cloud: true, color: 'photo', boxes: false, paths: [] },
   match: { cloud: true, color: 'photo', boxes: false, paths: [] },
+  preview: { cloud: true, color: 'photo', boxes: false, paths: [] },
   path: { cloud: false, color: 'photo', boxes: false, paths: ['smooth', 'live', 'odom'] },
   cloud: { cloud: true, color: 'photo', boxes: false, paths: ['smooth'] },
   objects: { cloud: true, color: 'parts', boxes: false, paths: [] },
   check: { cloud: true, color: 'photo', boxes: true, paths: [] },
   upload: { cloud: true, color: 'photo', boxes: true, paths: [] },
 };
+// Clouds of their own, which these steps show instead of the finished one: <step>.ply
+const OTHERS = ['match', 'preview'];
 const runAll = () => [current()?.merged ? 'match' : 'download', 'path', 'cloud', 'objects'];
 // The fastest way to the robot: without the objects. The point cloud computes the path itself
 const quickUpload = () => [...[current()?.merged ? 'match' : 'download', 'cloud'].filter((s) => !current().done[s]), 'upload'];
@@ -130,7 +134,7 @@ function choose(id) {
   state.options.name = null;
   message('');
   viewer?.setCloud(null);
-  viewer?.setMatch(null);
+  for (const kind of OTHERS) viewer?.setOther(kind, null);
   viewer?.setPaths(null);
   viewer?.setObjects([]);
   history.replaceState(null, '', `#${encodeURIComponent(id)}`);
@@ -169,13 +173,18 @@ async function load() {
       viewer?.setPaths(path);
       if (state.step === 'path') viewer?.resetView();
     }
-    if (done.match && state.loaded.match !== version.match && !(busyHere() && state.job.step === 'match')) {
-      const cloud = await (await ask(fileUrl('match.ply'))).arrayBuffer();
+    for (const kind of OTHERS) {
+      if (!done[kind] && state.loaded[kind]) {      // a new match has removed the preview
+        state.loaded[kind] = null;
+        viewer?.setOther(kind, null);
+      }
+      if (!done[kind] || state.loaded[kind] === version[kind] || (busyHere() && state.job.step === kind)) continue;
+      const cloud = await (await ask(fileUrl(`${kind}.ply`))).arrayBuffer();
       if (!same()) return;
-      state.loaded.match = version.match;
-      viewer?.setMatch(new Uint8Array(cloud));
+      state.loaded[kind] = version[kind];
+      viewer?.setOther(kind, new Uint8Array(cloud));
       setupHeights();
-      if (state.step === 'match') {
+      if (state.step === kind) {
         renderView();
         viewer?.resetView();
       }
@@ -203,7 +212,7 @@ async function load() {
       viewer?.setCloud(new Uint8Array(cloud), points && new Uint8Array(points));
       setupHeights();
       applyEdits();
-      if (first && state.step !== 'match') viewer?.resetView();
+      if (first && !OTHERS.includes(state.step)) viewer?.resetView();
     }
     if (done.objects && !state.finds.length) await loadFinds();
   } catch (err) {
@@ -253,6 +262,7 @@ function stepFact({ id }, how) {
   switch (id) {
     case 'download': return rec.done.download ? `On this PC · ${gigabytes(rec.size)}` : rec.on_robot ? `On the robot · ${gigabytes(rec.size)}` : 'Not here';
     case 'match': return rec.done.match ? `${rec.merged.recordings.length} of ${rec.merged.sources.length} scans fit together` : `${rec.merged.sources.length} scans`;
+    case 'preview': return rec.done.preview ? 'Rough dots, ready' : 'Optional: rough dots in seconds';
     case 'path': return rec.done.path ? (state.path ? `${state.path.length.toFixed(1)} m` : 'Done') : rec.done.cloud ? 'Compute it again to see it' : 'Join odometry and loop closures';
     case 'cloud': return rec.done.cloud ? `${(rec.meta.points / 1e6).toFixed(2)} M dots, ${cm(rec.meta.voxel)} apart` : 'Fuse the depth images';
     case 'objects': return rec.done.objects ? `${state.scene?.objects.length ?? ''} objects, ${state.scene?.walls.length ?? ''} walls${state.scene?.every > 1 ? `, from 1 in ${state.scene.every} photos` : ''}` : 'Floor, walls, objects';
@@ -395,6 +405,8 @@ function stepBody({ id }) {
       gone.addEventListener('click', removeMerge);
       return [say(rec.done.match ? 'Each scan has its own colour. Where they fit, walls and furniture lie on top of each other.' : 'Looks for the same details in the photos of the scans, then moves their surfaces onto each other.'), list, pairs, gone];
     }
+    case 'preview': return [say('Shows in seconds what the scan covers: about 10 s for a flat, under a minute for a long drive. Walls are thicker, and outdoors things may be doubled. “Point cloud” makes the exact dots and does not need this step.'),
+      field('Use depth up to, in m', 'max_depth', { type: 'number', min: 1, max: 10, step: 0.5 })];
     case 'path': return [say('The live path jumps when the SLAM closes a loop. The corrected path applies every loop closure to the past, without jumps.'),
       ...(state.path ? [facts([['Way', `${state.path.length.toFixed(1)} m in ${Math.round(state.path.seconds)} s`], ['Loops closed', state.path.loops ? 'Yes' : 'No SLAM data recorded'],
         ['Jumps over 2 cm in the live path', state.path.jumps], ['Corrected by, median', cm(state.path.moved.median)], ['Corrected by, at most', cm(state.path.moved.max)]])] : [])];
@@ -514,7 +526,8 @@ function open(id) {
     showPhotos();
   }
   render();
-  if (id === 'path' || was === 'match' || id === 'match') viewer?.resetView();
+  // the preview lies where the point cloud is: the view stays, to compare them
+  if (id === 'path' || was === 'match' || id === 'match' || ([was, id].includes('preview') && !viewer?.cloud)) viewer?.resetView();
 }
 
 // ------------------------------------------------------------------------------ merging scans
@@ -671,7 +684,7 @@ function renderLog() {
 // ------------------------------------------------------------------------------ 3D view
 
 function setupHeights() {
-  const boxes = [viewer?.cloud, viewer?.match].filter(Boolean).map((c) => c.box);
+  const boxes = [viewer?.cloud, viewer?.match, viewer?.preview].filter(Boolean).map((c) => c.box);
   if (!boxes.length) return;
   const box = boxes.reduce((all, b) => all.union(b), boxes[0].clone());
   Object.assign($('#above'), { min: box.min.z + 0.1, max: box.max.z + 0.05 });
@@ -693,18 +706,19 @@ function renderView() {
   if (finding) $('#side').dataset.folded = 'false';
   $('#objects').hidden = finding;
   const matching = step === 'match';
-  const cloud = matching ? viewer?.match : viewer?.cloud;
+  const other = OTHERS.includes(step) ? step : null;
+  const cloud = viewer?.[other || 'cloud'];
   $('#paths').hidden = !state.path;
   for (const label of document.querySelectorAll('[data-need]')) label.hidden = { cloud: !cloud, dots: !cloud || !look.cloud, objects: !state.scene }[label.dataset.need];
   for (const box of document.querySelectorAll('[data-path]')) box.checked = look.paths.includes(box.dataset.path);
   $('#show-cloud').checked = look.cloud;
   $('#show-boxes').checked = look.boxes;
   $('#show-models').checked = state.models;
-  $('#show-models').disabled = look.cloud || matching;      // they are in place of the dots
+  $('#show-models').disabled = look.cloud || Boolean(other);      // they are in place of the dots
   $('#show-models').parentElement.title = $('#show-models').disabled ? 'Untick Dots to see an example object in each box' : 'An example object of the same kind in each box';
   for (const b of $('#color').children) {
     b.setAttribute('aria-pressed', String(b.dataset.color === look.color));
-    b.disabled = b.dataset.color === 'parts' && (!state.scene || matching);
+    b.disabled = b.dataset.color === 'parts' && (!state.scene || Boolean(other));
     if (b.dataset.color === 'photo') b.textContent = matching ? 'Scans' : 'Photo';
   }
   let empty = '';
@@ -712,11 +726,12 @@ function renderView() {
   else if (!rec) empty = 'Enter the address of the robot at the top to see its recordings.';
   else if (step === 'path' && !state.path) empty = rec.done.download ? 'The camera path is not computed yet.' : 'Download the recording first.';
   else if (matching && !cloud) empty = busyHere() ? 'Comparing the scans…' : rec.done.match ? 'Loading…' : 'The scans are not matched yet.';
+  else if (other && !cloud) empty = busyHere() && state.job.step === other ? 'Making the preview…' : rec.done[other] ? 'Loading…' : 'There is no preview yet.';
   else if (step !== 'path' && !cloud) empty = rec.done.cloud ? 'Loading…' : 'There is no point cloud yet.';
   $('#empty').hidden = !empty;
   $('#empty p').textContent = empty;
   if (!viewer) return;
-  viewer.shown = { match: matching, cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), models: state.models && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
+  viewer.shown = { other, cloud: look.cloud, boxes: look.boxes && Boolean(state.scene), models: state.models && Boolean(state.scene), paths: Object.fromEntries(look.paths.map((p) => [p, true])) };
   viewer.kept = isSure;
   if (!cloud) return;
   const above = $('#above');
@@ -724,7 +739,7 @@ function renderView() {
   $('#above-value').textContent = off ? 'Off' : `${Number(above.value).toFixed(2)} m`;
   cloud.setClip(-1e9, off ? 1e9 : Number(above.value));
   viewer.models.setClip(-1e9, off ? 1e9 : Number(above.value));
-  cloud.size = (matching ? 0.035 : rec.meta.voxel || 0.02) * Number($('#size').value);
+  cloud.size = (other ? 0.035 : rec.meta.voxel || 0.02) * Number($('#size').value);
   cloud.mode = look.color === 'parts' && !state.scene ? 'photo' : look.color;
 }
 

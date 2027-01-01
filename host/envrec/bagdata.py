@@ -165,7 +165,12 @@ class Recording:
         self.depth_info, self.depth_stamps, self.depth_frame = one, pairs, frame
 
     def camera_pose(self, frame: str, stamp: float) -> Optional[np.ndarray]:
-        return self.tf.lookup(self.fixed, frame, stamp)
+        T = self.tf.lookup(self.fixed, frame, stamp)
+        if T is None and self.fixed != 'odom':
+            # the SLAM says nothing for some seconds, often at the start: its last or next correction holds
+            odom, shift = self.tf.lookup('odom', frame, stamp), self.tf.nearest('odom', self.fixed, stamp)
+            T = None if odom is None or shift is None else shift @ odom
+        return T
 
     def undistortion(self):
         info = self.color_info
@@ -182,11 +187,12 @@ class Recording:
         self.K = K
         self.size = (w, h)
 
-    def nodes(self) -> List[Dict]:
-        """One entry per used depth image: time, pose in odom and (live) in map, turning speed."""
+    def nodes(self, only=None) -> List[Dict]:
+        """One entry per used depth image: time, pose in odom and (live) in map, turning speed.
+        only: the times of those that were used before, in place of a new choice."""
         out = []
-        for t in sorted(self.depth_stamps):
-            if out and t - out[-1]['stamp'] < MIN_GAP:
+        for t in sorted(self.depth_stamps if only is None else set(only).intersection(self.depth_stamps)):
+            if only is None and out and t - out[-1]['stamp'] < MIN_GAP:
                 continue
             odom = self.tf.lookup('odom', self.depth_frame, t)
             live = self.camera_pose(self.depth_frame, t)

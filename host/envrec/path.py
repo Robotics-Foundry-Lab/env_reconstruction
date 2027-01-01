@@ -82,6 +82,28 @@ def solve_graph(T: np.ndarray, i, j, Z, sigma, iterations: int = 20):
     return T
 
 
+def pair_scans(xy: np.ndarray, live: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """The place of each scan in the graph of the SLAM, and its time and live pose. If the recording started later
+    than the SLAM, the first ones have no time, and the last may be missing in either list. Loops move only
+    some of the scans, so with the right partner most are where they were."""
+    n, m = len(xy), len(live)
+    best = None
+    for late in sorted(range(-(m - 10), n - 10 + 1), key=lambda s: abs(s - (n - m))):   # live[i] is xy[i + late]
+        a, b = max(0, late), min(n, m + late)
+        if b - a < 0.8 * min(n, m):
+            continue
+        off = np.linalg.norm(xy[a:b] - live[a - late:b - late, 1:3], axis=1)
+        # many loops: their neighbours still follow each other in the same steps
+        step = np.linalg.norm(np.diff(xy[a:b], axis=0) - np.diff(live[a - late:b - late, 1:3], axis=0), axis=1)
+        cost = np.median(off) + np.median(step)
+        if best is None or cost < best[0] - 0.01:
+            best = cost, a, b, late
+    _, a, b, late = best
+    if late != n - m:
+        LOG.info('The last %s of the SLAM is missing in the recording', 'place' if late > n - m else 'scan')
+    return xy[a:b], live[a - late:b - late]
+
+
 def smooth_path(rec: Recording, nodes: List[Dict]) -> Optional[np.ndarray]:
     """Poses of the nodes on the path of the robot's own SLAM, with every loop closure applied to
     the past. None if the recording doesn't have it.
@@ -98,13 +120,11 @@ def smooth_path(rec: Recording, nodes: List[Dict]) -> Optional[np.ndarray]:
     if last is None:
         return None
     data = json.loads(last)
-    # if the recording started later than the SLAM, the first scans have no time: count from the end
     graph, scans = sorted(data['nodes']), sorted(data['scans'])
-    k = min(len(graph), len(scans))
-    if k < 10:
-        LOG.warning('The recorded SLAM trajectory has only %d scans', k)
+    if min(len(graph), len(scans)) < 10:
+        LOG.warning('The recorded SLAM trajectory has only %d scans', min(len(graph), len(scans)))
         return None
-    xy, live = np.array(graph[-k:])[:, 1:], np.array(scans[-k:])
+    xy, live = pair_scans(np.array(graph)[:, 1:], np.array(scans))
     base = 'base_footprint' if 'base_footprint' in rec.tf.frames() else 'base_link'
     odom = [rec.tf.lookup('odom', base, t) for t in live[:, 0]]
     use = [i for i, T in enumerate(odom) if T is not None]
@@ -173,7 +193,10 @@ def built_path(rec: Recording, model: Path) -> Tuple[List[Dict], np.ndarray]:
     file, camera = model / 'trajectory.json', model / 'camera.json'
     if file.exists():
         built = {x['stamp']: x['T_map_depth'] for x in json.loads(file.read_text())}
-        if all(n['stamp'] in built for n in nodes):
+        # not a new choice: another version may have left out some at the start, which changes all after it
+        mine = nodes if hasattr(rec, 'parts') else rec.nodes(only=built)
+        if len(mine) == len(built) and all(n['stamp'] in built for n in mine):
+            nodes = mine
             poses = np.array([built[n['stamp']] for n in nodes])
             if camera.exists():
                 rec.depth_error = json.loads(camera.read_text())['depth_error']

@@ -113,11 +113,26 @@ class TfBuffer:
         a = (stamp - t0) / (t1 - t0) if t1 > t0 else 0.0
         return parent, make_pose(ts[i - 1] + a * (ts[i] - ts[i - 1]), slerp(qs[i - 1], qs[i], a))
 
-    def to_root(self, frame: str, stamp: float, tolerance: float) -> Optional[Tuple[str, np.ndarray]]:
+    def nearest(self, child: str, parent: str, stamp: float) -> Optional[np.ndarray]:
+        """The measured transform that is closest in time, however long ago."""
+        if not self._sorted:
+            self._sort()
+        if child not in self.dynamic or self.dynamic[child][0] != parent:
+            return None
+        _, times, ts, qs = self.dynamic[child]
+        i = bisect.bisect_left(times, stamp)
+        if i == len(times) or i and stamp - times[i - 1] < times[i] - stamp:
+            i -= 1
+        return make_pose(ts[i], qs[i])
+
+    def to_root(self, frame: str, stamp: float, tolerance: float,
+                until: str = None) -> Optional[Tuple[str, np.ndarray]]:
         if not self._sorted:
             self._sort()
         T = np.eye(4)
         for _ in range(64):
+            if frame == until:
+                return frame, T
             edge = self._edge(frame, stamp, tolerance)
             if edge is None:
                 # a frame without parent is the root; a missing dynamic transform is a failure
@@ -129,7 +144,10 @@ class TfBuffer:
     def lookup(self, target: str, source: str, stamp: float,
                tolerance: float = 0.15) -> Optional[np.ndarray]:
         """T_target_source at stamp, or None."""
-        a = self.to_root(source, stamp, tolerance)
+        # straight up the tree: what is above the target may be missing at that time
+        a = self.to_root(source, stamp, tolerance, target)
+        if a is not None and a[0] == target:
+            return a[1]
         b = self.to_root(target, stamp, tolerance)
         if a is None or b is None or a[0] != b[0]:
             return None

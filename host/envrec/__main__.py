@@ -8,6 +8,7 @@
   envrec upload --robot 192.168.1.50:8080 --recording 0003_20261222-201500
   envrec merge  --recordings 0002_20261223-211029,0004_20261223-211958   (find how they fit together,
                                                 then build the merged_... like a recording)
+  envrec preview --recording 0003_20261222-201500   (a rough point cloud in seconds)
   envrec gui    [--robot 192.168.1.50:8080]   (all of this in the browser, and editing the objects)
 
 Work folder per recording:
@@ -17,6 +18,7 @@ Work folder per recording:
                                    scene.json, points.bin and photo_*.jpg
                                    (floor, walls, objects and photos of them),
                                    path.json (the path before and after the correction, for the GUI)
+  work/<recording>/preview.ply     the rough point cloud of envrec preview
   work/<recording>/steps/          what the analysis found in each photo, for the GUI
 """
 
@@ -84,9 +86,20 @@ def cmd_merge(args):
     folder = work / (args.recording or f'merged_{datetime.datetime.now():%Y%m%d-%H%M%S}')
     folder.mkdir(parents=True, exist_ok=True)
     run(work, folder, ids)
+    (folder / 'preview.ply').unlink(missing_ok=True)      # made with the earlier match
     if (folder / MODEL).exists():               # built with the earlier match: doesn't fit any more
         shutil.rmtree(folder / MODEL)
     LOG.info('Next: build --recording %s', folder.name)
+
+
+def cmd_preview(args):
+    import torch
+    if not torch.cuda.is_available():
+        raise SystemExit('No CUDA GPU visible in the container (NVIDIA Container Toolkit?)')
+    from .preview import build
+    root = Path(args.work) / args.recording
+    LOG.info('== Quick preview')
+    build(root / 'bag', root / 'preview.ply', args.max_depth)
 
 
 def cmd_gui(args):
@@ -285,12 +298,15 @@ def main(argv=None):
     me.add_argument('--recording', help='id of the result (default: merged_<date>-<time>)')
     pa = sub.add_parser('path', help='only the corrected camera path of a downloaded recording')
     pa.add_argument('--recording', required=True)
+    pr = sub.add_parser('preview', help='a rough point cloud in seconds, as work/<recording>/preview.ply')
+    pr.add_argument('--recording', required=True)
+    pr.add_argument('--max-depth', type=float, default=4.0, help='m, farther measurements are not used')
     gu = sub.add_parser('gui', help='run and check every step in the browser, edit the objects')
     gu.add_argument('--robot', help='address of the robot; can be entered in the GUI too')
     gu.add_argument('--port', type=int, default=8090)
     gu.add_argument('--host', default='127.0.0.1',
                     help='default: only this PC. 0.0.0.0: everyone in the network, there is no password')
-    for sp in (lp, bp, an, ar, ph, up, dl, me, pa, gu):
+    for sp in (lp, bp, an, ar, ph, up, dl, me, pa, pr, gu):
         sp.add_argument('--work', default=os.environ.get('ENVREC_WORK', 'work'),
                         help='work folder (default: work/ next to envrec.sh)')
     args = p.parse_args(argv)
@@ -299,7 +315,7 @@ def main(argv=None):
     logging.getLogger('httpx').setLevel(logging.WARNING)     # a line per request to Hugging Face
     {'list': cmd_list, 'build': cmd_build, 'analyse': cmd_analyse, 'arrange': cmd_arrange, 'photos': cmd_photos,
      'upload': cmd_upload,
-     'download': cmd_download, 'path': cmd_path, 'merge': cmd_merge,
+     'download': cmd_download, 'path': cmd_path, 'preview': cmd_preview, 'merge': cmd_merge,
      'gui': cmd_gui}[args.cmd](args)
 
 

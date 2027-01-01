@@ -96,21 +96,22 @@ export class Viewer {
     this.scene.add(this.cloud.object);
   }
 
-  setMatch(bytes) {
-    if (this.match) {
-      this.scene.remove(this.match.object);
-      this.match.dispose();
-      this.match = null;
+  // kind: 'match' (the scans on top of each other) or 'preview' (the rough dots)
+  setOther(kind, bytes) {
+    if (this[kind]) {
+      this.scene.remove(this[kind].object);
+      this[kind].dispose();
+      this[kind] = null;
     }
     if (!bytes) return;
     const data = parsePly(bytes);
     shuffle(data);
-    this.match = new PointCloud(data);
-    this.scene.add(this.match.object);
+    this[kind] = new PointCloud(data);
+    this.scene.add(this[kind].object);
   }
 
   // The dots to show now
-  get dots() { return this.shown.match ? this.match : this.cloud; }
+  get dots() { return this.shown.other ? this[this.shown.other] : this.cloud; }
 
   // The dots of deleted objects are "other" again, as they will be on the robot
   setDeleted(deleted) {
@@ -156,7 +157,7 @@ export class Viewer {
     }
   }
 
-  setHeights(lo, hi) { for (const c of [this.cloud, this.match]) c?.setRamp(lo, hi); }
+  setHeights(lo, hi) { for (const c of [this.cloud, this.match, this.preview]) c?.setRamp(lo, hi); }
 
   bounds() {
     if (this.dots && this.shown.cloud) return this.dots.box.clone();
@@ -202,8 +203,8 @@ export class Viewer {
     for (const [kind, line] of Object.entries(this.lines)) line.visible = Boolean(this.shown.paths[kind]);
     const r = this.renderer;
     const cloud = this.shown.cloud && this.dots;
-    for (const c of [this.cloud, this.match]) if (c) c.object.visible = c === cloud;
-    const models = !cloud && this.shown.models && !this.shown.match;
+    for (const c of [this.cloud, this.match, this.preview]) if (c) c.object.visible = c === cloud;
+    const models = !cloud && this.shown.models && !this.shown.other;
     this.models.group.visible = models;
     if (models) this.models.place({ kept: this.kept, appeared: () => true, inside: () => true });
     this.grid.visible = !cloud && !(models && this.models.hasFloor);

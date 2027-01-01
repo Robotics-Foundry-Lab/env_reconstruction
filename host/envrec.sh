@@ -4,6 +4,7 @@
 #   ./envrec.sh login                                   Hugging Face token for SAM 3 (once)
 #   ./envrec.sh list  --robot ROBOT:8080                recordings on the robot
 #   ./envrec.sh build --robot ROBOT:8080 --recording ID download, build, upload (a few min)
+#   ./envrec.sh preview --recording ID                  a rough point cloud in seconds
 #   ./envrec.sh analyse --robot ROBOT:8080 --recording ID  floor, walls, objects of a built model
 #   ./envrec.sh arrange --recording ID                  fit walls and boxes together again (seconds),
 #                                                       --off: boxes as they were found

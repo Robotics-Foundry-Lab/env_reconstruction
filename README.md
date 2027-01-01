@@ -140,6 +140,7 @@ The page runs the same steps as `build`, one by one or all together, and shows w
 |---|---|
 | Recording | the recordings on the robot and on this PC; downloads one |
 | Match the scans | only for merged scans: each scan in its colour, and photos with the details they have in common |
+| Quick preview | optional: [rough dots in seconds](#quick-preview), to see what the scan covers |
 | Camera path | the corrected path next to the live one, with its jumps, and the odometry alone |
 | Point cloud | the dots; spacing, depth range and the source of the distances can be set |
 | Find objects | *Swap with the earlier result* brings back the objects from before the last search, with your names and deletions, and again swaps them back; one earlier result is kept per scan, until the point cloud is built again. *Photos to search*: all, or only every 2nd to 10th for a quick result. Every photo with the outlines found in it while the search runs, then the names the language model gives; in 3D the floor, walls and objects in their own colours |
@@ -157,6 +158,21 @@ sends them too. Building the dots or finding the objects again removes them (the
 `envrec.sh` needs no `sudo` if you are in the `docker` group (`sudo usermod -aG docker $USER`, once).
 The page has no password and is only reachable from this PC (`--host 0.0.0.0` opens it to the network,
 `--port` changes the port). Ctrl+C in the terminal stops it, and a step that is running.
+
+### Quick preview
+
+*Quick preview* in the browser, or `./envrec.sh preview --recording ID`, makes a rough point cloud in `work/<recording>/preview.ply`:
+
+| Recording | Preview | Point cloud |
+|---|---|---|
+| 0007, a flat | 9 s | a few minutes |
+| 0010, outdoors | 9 s | about 5 min |
+| 0005, a drive of 13 min through corridors | 39 s | about 15 min |
+
+It fits the path to the depth images only, then puts the dots of every few depth images into cells of 3 cm,
+coloured by the photo of the same moment, and drops what only one image saw. So walls are thicker, shiny
+floors without distances stay empty, and outdoors things may be doubled. It doesn't touch the point cloud or
+the objects, and no other step needs it. A merged scan can have one after *Match the scans*; a new match removes it.
 
 ### Merge several scans
 
@@ -432,6 +448,41 @@ On the way, two errors of the camera are measured for each recording:
 
 If the result isn't better, or a pose moves by more than 50 cm, the path stays as it was.
 
+#### Fitting the path to the photos
+
+Outdoors that is not enough: depth images reach 4 m and show little but the ground there, wheels slip on paving, and
+the lidar finds few walls. Photos show far more, and things far away tell exactly how the camera turned. So
+`visual.py` finds up to 2000 details (SIFT) in the photo of each depth image and looks for them in the photos right
+after it and in those of the same place at another time. Each detail lies on a ray from the first camera, at
+an unknown distance; where it should be in the other photos and where it is differ by some pixels. `refine.py` moves
+the cameras until they don't, together with the surfaces and the odometry. With photos, it also compares depth images that look the
+opposite way, as on the way back along the same fence.
+
+A tenth of the photos is left out and only checks the result. It is used if these fit better than before, and
+the depth images, also those that look the opposite way, don't fit worse. Otherwise the path from the depth images stays.
+
+Surfaces seen again more than 15 s later from the opposite side, more than 5 cm apart:
+
+| | only depth images | with photos | time |
+|---|---|---|---|
+| 0010, outdoors | 68 % | 14 % | 2 min |
+| 0005, a building | 18 % | 8 % | 14.5 min |
+| 0006, rooms | 29 % | 25 % | 74 s |
+| 0007, rooms | 30 % | 21 % | 75 s |
+| 0008, rooms | 39 % | 41 % | 6 s |
+| 0004, a room | 16 % | photos not used | 11 s |
+
+In 0008, few photos fit together; there, the views from the same side got better (28 % to 24 %).
+
+A gate post seen from the front and later from behind has neither a photo nor a surface in common, and a wire fence has
+no surface at all. But it stands in one place. So `upright.py` draws short pieces of the way from above, only what is between 35 cm
+and 1.6 m high, and lays pieces that show the same place at another time over each other. In the merge of 0009, 0010 and 0011, the gate
+was there twice, 30 cm apart, though the photos fitted to 0.3 pixels. With these ties 71 % of such things are in the same place
+instead of 57 %, and the photos fit as before. If the photos or the surfaces fit worse, the ties are not used.
+
+Where the floor is too rough for its direction to be measured dot by dot, as with paving, a plane is laid
+through it in each image. In 0010 the camera was 2.8° off its description.
+
 ### From depth images to the point cloud
 
 ```mermaid
@@ -618,12 +669,17 @@ floor at height 0, so only a turn and a shift between them are unknown. `merge.p
 1. **Photos.** SIFT finds up to 1500 details per photo, and a coarse NVBLOX map (4 cm) gives their place in 3D.
    Every pair of photos with enough details in common votes for a turn and shift (RANSAC); the one that
    most pairs agree on wins.
-2. **Shape, if the photos find nothing.** The upright surfaces seen from above are laid over each other in
+2. **Things far away, if that finds nothing.** Outdoors, photos often share only houses and trees beyond the 5 m of the
+   depth camera. Seen from two places, the directions to the same detail and the way between the places lie in one
+   plane. Every path is in metres, so many such pairs of photos tell the turn and the shift, to about 20 to 50 cm.
+   Posts, gates and corners then tell the exact place.
+   At least five pairs have to agree; the surfaces and the check below confirm it.
+3. **Shape, if the photos find nothing.** The upright surfaces seen from above are laid over each other in
    every direction. As rooms look alike, this has to fit much better than any other position.
-3. **Surfaces.** ICP moves the surfaces exactly onto each other.
-4. **Check.** Each photo's depth is compared with the other recording's map from the same place. Less than 35 %
+4. **Surfaces.** ICP moves the surfaces exactly onto each other.
+5. **Check.** Each photo's depth is compared with the other recording's map from the same place. Less than 35 %
    agreement is no match (55 % without matching photos). The same room gives about 70 to 85 %, different rooms about 10 %.
-5. **One graph.** Each path is bent by a few cm of drift, so a turn and shift alone would double some
+6. **One graph.** Each path is bent by a few cm of drift, so a turn and shift alone would double some
    walls. All paths go into one pose graph, stiff as their odometry and tied together at every pair of
    photos that sees the same. Ties that contradict the others lose their weight.
 
@@ -647,7 +703,10 @@ Recording 0004, a room driven through in 68 s (6 m of path):
 | `bagdata.py`, `geometry.py` | read the bag, look up TF poses, choose the photos |
 | `stereo.py` | distances from the infrared pictures, and where they are kept |
 | `path.py` | `smooth_path()` builds graph 2 and gives the pose of every depth image, `solve_graph()` solves it |
-| `refine.py` | `refine()` fits the path to the depth images and measures the errors of the camera |
+| `refine.py` | `refine()` fits the path to the depth images and photos and measures the errors of the camera |
+| `upright.py` | `Upright` finds where posts, gates and fences seen again from another side should be |
+| `visual.py` | `Seen` finds the same details in several photos and tells `refine.py` how far off they are |
+| `preview.py` | the rough point cloud in seconds |
 | `dots.py` | `fuse()` the TSDF, `surface_voxels()` and `build()` the dots, `colorize()` the colours |
 | `thin.py` | `thin_parts()` adds table legs and floor that NVBLOX averages away |
 | `scene.py` | `fit_walls()` the room, `gather()` joins the objects of all photos |
@@ -673,7 +732,7 @@ src/env_reconstruction  scan_monitor: rates, resolution, size, disk guard; write
 recordings/             bags (not in git)
 models/                 uploaded models (not in git)
 host/                   PC pipeline: Dockerfile (CUDA 12.8, nvblox_torch 0.0.10),
-                        envrec.sh, envrec/ (bagdata, stereo, path, refine, dots, thin, scene, rooms, arrange, measured, panes, windows, boxer, objects, models, names, export, robot, gui);
+                        envrec.sh, envrec/ (bagdata, stereo, path, refine, visual, upright, preview, dots, thin, scene, rooms, arrange, measured, panes, windows, boxer, objects, models, names, export, robot, gui);
                         envrec/web/: page of the GUI. web/scans/ and robot.css are copies of feature_manager's,
                         view.html is its 3D Scans tab
 docs/                   figures of this README and the script that draws them

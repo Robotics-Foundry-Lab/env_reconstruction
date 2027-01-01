@@ -6,6 +6,8 @@ metres and have the floor at height 0, so between two of them only a turn and a 
   1. a coarse NVBLOX map per recording, to know the depth of each photo
   2. the same details in photos of both recordings (SIFT), as points in 3D: each pair of photos that
      fits together votes for a turn and shift, and the one that most pairs agree on wins
+     Outdoors the same things are often only seen from far away, where the depth camera measures
+     nothing. Then the directions in which they are seen from both paths tell the turn and shift
   3. if the photos find nothing (other light, other direction): the outline of the walls from above
      is tried in all directions
   4. the surfaces are moved exactly onto each other (ICP)
@@ -31,10 +33,13 @@ from .bagdata import nearer, Recording
 from .geometry import invert, visited
 from .path import camera_path, posed_photos, _inv, solve_graph
 from .refine import refine
+from .visual import alike
 
 LOG = logging.getLogger('envrec.merge')
 VOXEL = 0.04            # m, of the coarse maps
 DETAILS = 1500          # per photo
+FAR_DETAILS = 4000      # per photo, if they may be far away,
+FAR_PAIRS = 20000       # and pairs of photos that are compared for them
 PHOTOS = 150            # per recording, spread evenly; up to 3 times as many in a large area
 SMALL = 4               # depth is looked up in pictures this much smaller
 MAPS = 3                # coarse maps kept in GPU memory, others wait in main memory
@@ -197,6 +202,98 @@ def by_photos(a: Scan, b: Scan) -> Optional[Dict]:
             'off': float(np.median(np.linalg.norm(move(T, Q[ok]) - P[ok], axis=1)))}
 
 
+def far_details(s: Scan, step: int) -> List[Tuple[np.ndarray, 'torch.Tensor']]:
+    """All details of the photos, also those without a distance: direction from the camera, and look."""
+    import torch
+    from concurrent.futures import ThreadPoolExecutor
+
+    def find(f):
+        grey = cv2.cvtColor(s.rec.decode_photo(f['jpeg']), cv2.COLOR_RGB2GRAY)
+        grey = cv2.createCLAHE(3.0, (8, 8)).apply(grey)
+        keys, look = cv2.SIFT_create(FAR_DETAILS, contrastThreshold=0.02).detectAndCompute(grey, None)
+        if look is None:
+            return np.zeros((0, 2)), np.zeros((0, 128), np.float32)
+        x = (np.array([k.pt for k in keys]) - s.rec.K[:2, 2]) / s.rec.K[[0, 1], [0, 1]]
+        return x, np.sqrt(look / np.maximum(look.sum(1, keepdims=True), 1e-6)).astype(np.float32)
+    with ThreadPoolExecutor(8) as pool:
+        return [(x, torch.tensor(look, device='cuda').half()) for x, look in pool.map(find, s.photos[::step])]
+
+
+def by_directions(a: Scan, b: Scan) -> Optional[Dict]:
+    """b -> a from details of any distance. Seen from two places, the directions to the same thing and the way
+    between the places lie in one plane. Each path is in metres, so many such pairs tell the shift, too."""
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy.optimize import least_squares
+    step = int(np.ceil(np.sqrt(len(a.photos) * len(b.photos) / FAR_PAIRS)))
+    da, db = far_details(a, step), far_details(b, step)
+    pixel, pairs = 1 / a.rec.K[0, 0], []
+
+    def motion(pair):
+        i, j, m = pair
+        x, y = db[j][0][m[:, 1]], da[i][0][m[:, 0]]
+        if len(m) < 20:
+            return None
+        E, ok = cv2.findEssentialMat(x, y, np.eye(3), cv2.USAC_MAGSAC, 0.999, pixel, 1000)
+        if E is None or E.shape != (3, 3) or ok.sum() < 20 or ok.mean() < 0.3:
+            return None
+        _, R, _, _ = cv2.recoverPose(E, x, y, np.eye(3), mask=ok.copy())
+        # turn of b's map in a's map, as this pair says. Both are level
+        M = a.photos[i * step]['T'][:3, :3] @ R @ b.photos[j * step]['T'][:3, :3].T
+        if M[2, 2] < np.cos(0.1):
+            return None
+        ok = ok.ravel() > 0
+        return i * step, j * step, y[ok], x[ok], np.arctan2(M[1, 0] - M[0, 1], M[0, 0] + M[1, 1])
+    with ThreadPoolExecutor(8) as pool:
+        for i in range(len(da)):
+            found = [(i, j, alike(da[i][1], db[j][1])) for j in range(len(db))]
+            pairs += [x for x in pool.map(motion, found) if x]
+    if len(pairs) < 5:
+        return None
+
+    def rays(s, k, x):
+        d = np.c_[x, np.ones(len(x))] @ s.photos[k]['T'][:3, :3].T
+        return d / np.linalg.norm(d, axis=1, keepdims=True)
+    A = np.concatenate([rays(a, i, y) for i, _, y, _, _ in pairs])
+    B = np.concatenate([rays(b, j, x) for _, j, _, x, _ in pairs])
+    pair = np.repeat(np.arange(len(pairs)), [len(x[2]) for x in pairs])
+    eye_a = np.array([a.photos[x[0]]['T'][:3, 3] for x in pairs])[pair]
+    eye_b = np.array([b.photos[x[1]]['T'][:3, 3] for x in pairs])[pair]
+    yaws = np.array([x[4] for x in pairs])
+
+    def off(x):                                 # pixels from the plane
+        T = pose(x[0], x[1:])
+        d, v = move(T, eye_b) - eye_a, B @ T[:3, :3].T
+        n = np.cross(d, v)
+        return np.einsum('ij,ij->i', A, n) / np.maximum(np.linalg.norm(n, axis=1), 1e-3) / pixel
+
+    def many(x):                                # not more say for a pair because it has more details
+        return np.r_[off(x) * weight, x[3] / 0.05]
+    weight = 1 / np.sqrt(np.bincount(pair)[pair] / 20)
+    # the turn that most pairs agree on; with it the shift follows from linear equations
+    yaw = max(yaws, key=lambda y: np.sum(np.cos(yaws - y) > np.cos(0.05)))
+    c = np.cross(B @ pose(yaw, 0)[:3, :3].T, A)
+    rest, w = np.einsum('ij,ij->i', c, move(pose(yaw, 0), eye_b) - eye_a), np.ones(len(c))
+    for _ in range(30):
+        t = np.linalg.solve((c.T * w) @ c + np.diag([1e-9, 1e-9, 1e-2 * w.sum()]), -(c.T * w) @ rest)
+        w = 1 / (1 + ((c @ t + rest) / 0.01) ** 2)
+    best = least_squares(many, [yaw, *t], loss='cauchy', f_scale=2.0, x_scale=[0.01, 0.1, 0.1, 0.1])
+    x, good = best.x, np.abs(off(best.x)) < 4
+    count = np.bincount(pair[good], minlength=len(pairs))
+    fits = np.nonzero((count >= 15) & (count > 0.5 * np.bincount(pair)))[0]
+    say = np.linalg.inv(best.jac.T @ best.jac + 1e-9 * np.eye(4))
+    # the details of a pair, and pairs of neighbours, are wrong together
+    sure = float(np.sqrt(np.linalg.eigvalsh(say[1:3, 1:3])[-1]) * 2 * np.sqrt(20))
+    LOG.info('  far away details: %d pairs of photos, %d of them fit together; the shift is known to %.0f cm',
+             len(pairs), len(fits), 100 * sure)
+    if len(fits) < 5 or len(fits) < 0.5 * len(pairs) or sure > 0.5:
+        return None
+    k = int(np.argmax(count))
+    here, there = ((x * s.rec.K[[0, 1], [0, 1]] + s.rec.K[:2, 2])[good[pair == k]]
+                   for s, x in ((a, pairs[k][2]), (b, pairs[k][3])))
+    return {'T': pose(x[0], x[1:]), 'lines': (here, there),
+            'pairs': [(pairs[k][0], pairs[k][1], int(count[k])) for k in fits[np.argsort(-count[fits])]]}
+
+
 def icp(a: Scan, b: Scan, T: np.ndarray, start: float = 0.3) -> np.ndarray:
     """Moves b's surfaces exactly onto those of a: turn around the vertical and shift."""
     tree = cKDTree(a.p)
@@ -219,6 +316,49 @@ def icp(a: Scan, b: Scan, T: np.ndarray, start: float = 0.3) -> np.ndarray:
         D[:3, 3] = c + x[1:] - D[:3, :3] @ c
         T = D @ T
     return T
+
+
+def slide(a: Scan, b: Scan, T: np.ndarray, far: float = 1.0) -> np.ndarray:
+    """Things far away tell the shift only roughly, and long fences or walls lie on each other wherever they are
+    along their length. Posts, gates and corners tell it exactly: every shift up to this far is tried with what
+    stands upright, and the best one is fitted."""
+    def upright(s):
+        ok = (np.abs(s.n[:, 2]) < 0.4) & (s.p[:, 2] > 0.3) & (s.p[:, 2] < 2.2)
+        return s.p[ok], s.n[ok]
+    (pa, na), (pb, nb) = upright(a), upright(b)
+    near = cKDTree(pa[:, :2]).query(move(T, pb)[:, :2], distance_upper_bound=far + 0.5)[0]
+    pb, nb = pb[np.isfinite(near)], nb[np.isfinite(near)]
+    if min(len(pa), len(pb)) < 200:
+        return T
+    pick = np.random.default_rng(0).permutation(len(pb))[:6000]
+    pb, nb, tree = pb[pick], nb[pick], cKDTree(pa)
+    middle = move(T, pb).mean(0)
+
+    def fits(M, wide):
+        d, i = tree.query(move(M, pb), distance_upper_bound=3 * wide)
+        ok = np.isfinite(d)
+        same = np.zeros(len(d))
+        same[ok] = np.exp(-(d[ok] / wide) ** 2) * (np.einsum(
+            'ij,ij->i', na[i[ok]], nb[ok] @ M[:3, :3].T) > 0.7)
+        return same.mean()
+
+    def shifted(x, y, yaw):                     # turned around the middle of what both have
+        D = pose(yaw, 0)
+        D[:3, 3] = middle + [x, y, 0] - D[:3, :3] @ middle
+        return D @ T
+    steps = np.arange(-far, far + 0.01, 0.1)
+    tries = [(x, y, yaw) for x in steps for y in steps for yaw in np.radians((-2, 0, 2))]
+    tries.sort(key=lambda t: -fits(shifted(*t), 0.1))
+    best = tries[0]
+    for size in (0.05, 0.025, 0.01):
+        turn = size / 3
+        best = max(((best[0] + i * size, best[1] + j * size, best[2] + k * turn)
+                    for i in range(-2, 3) for j in range(-2, 3) for k in range(-2, 3)),
+                   key=lambda t: fits(shifted(*t), 0.06))
+    before, now = fits(T, 0.06), fits(shifted(*best), 0.06)
+    LOG.info('  upright things: moved by %.0f cm, %.1f deg; %.0f %% -> %.0f %% of them fit',
+             100 * np.hypot(*best[:2]), np.degrees(best[2]), 100 * before, 100 * now)
+    return shifted(*best) if now > before else T
 
 
 def check(a: Scan, b: Scan, T: np.ndarray) -> Dict:
@@ -364,7 +504,14 @@ def match(a: Scan, b: Scan) -> Optional[Dict]:
             T, seen = found['T'], check(a, b, found['T'])
         if seen['agree'] >= 0.35:
             return {'T': T, 'by': 'photos', 'pairs': found['pairs'], **seen}
-    LOG.info('  the photos have too little in common, trying the shape of the walls')
+    LOG.info('  the photos have too little in common nearby, trying what they show far away')
+    found = by_directions(a, b)
+    if found:
+        T = icp(a, b, slide(a, b, found['T']), 0.1)
+        seen = check(a, b, T)
+        if seen['agree'] >= 0.35 and seen['overlap'] >= 0.03:
+            return {**found, 'T': T, 'by': 'photos', **seen}
+    LOG.info('  that is not enough either, trying the shape of the walls')
     tries = sorted(((check(a, b, T), T) for T in (icp(a, b, T) for T in by_shape(a, b))),
                    key=lambda x: -x[0]['agree'])
     if not tries:
@@ -378,17 +525,18 @@ def match(a: Scan, b: Scan) -> Optional[Dict]:
     return {'T': T, 'by': 'shape', 'pairs': [], **seen}
 
 
-def picture(a: Scan, b: Scan, T: np.ndarray, pairs: List, file: Path):
+def picture(a: Scan, b: Scan, T: np.ndarray, pairs: List, file: Path, seen=None):
     """The best pair of photos side by side, with lines between the details they have in common."""
     i, j, _ = pairs[0]
-    ka, kb = next(x[2:] for x in same_details(a, b) if x[:2] == (i, j))
-    ok = np.linalg.norm(move(T, b.points[j][kb]) - a.points[i][ka], axis=1) < 0.12
+    if seen is None:
+        ka, kb = next(x[2:] for x in same_details(a, b) if x[:2] == (i, j))
+        ok = np.linalg.norm(move(T, b.points[j][kb]) - a.points[i][ka], axis=1) < 0.12
+        seen = a.at[i][ka[ok]], b.at[j][kb[ok]]
     both = np.hstack([s.rec.decode_photo(s.photos[k]['jpeg']) for s, k in ((a, i), (b, j))])[..., ::-1]
     both = both.copy()
-    lines = np.nonzero(ok)[0]
-    for k in lines[::max(1, len(lines) // 40)]:
-        p = a.at[i][ka[k]].astype(int)
-        q = b.at[j][kb[k]].astype(int) + [a.rec.size[0], 0]
+    for k in range(0, len(seen[0]), max(1, len(seen[0]) // 40)):
+        p = seen[0][k].astype(int)
+        q = seen[1][k].astype(int) + [a.rec.size[0], 0]
         cv2.line(both, tuple(map(int, p)), tuple(map(int, q)), (90, 230, 120), 2, cv2.LINE_AA)
         for x in (p, q):
             cv2.circle(both, tuple(map(int, x)), 5, (90, 230, 120), -1, cv2.LINE_AA)
@@ -463,7 +611,8 @@ def run(work: Path, folder: Path, ids: List[str]):
     poses = [s.poses for s in rigid]
     for n, e in enumerate(edges):
         if e['pairs']:
-            picture(scans[e['a']], scans[e['b']], e['T'], e['pairs'], folder / f'match_{n}.jpg')
+            picture(scans[e['a']], scans[e['b']], e['T'], e['pairs'], folder / f'match_{n}.jpg',
+                    e.get('lines'))
 
     def fits(group):
         return [check(group[use.index(e['a'])], group[use.index(e['b'])], np.eye(4)) for e in edges]
@@ -536,7 +685,7 @@ class Merged:
     def camera_path(self):
         nodes = []
         for rec, F, (stamps, _) in zip(self.parts, self.frames, self.solved):
-            mine = rec.nodes()
+            mine = rec.nodes(only=stamps)
             if [n['stamp'] for n in mine] != stamps:
                 raise SystemExit('A recording has changed since the match: match them again')
             nodes += [{**n, 'live': F @ n['live']} for n in mine]
